@@ -5,8 +5,12 @@ Fault Injection
 
 ``fn_fleetsim`` injects deterministic runner-layer and network-layer faults
 into a live fleet through the CLI, the Unix control socket, or declarative
-YAML recipes. Every planned, active, and cleared fault is recorded in
-``<run_dir>/events.jsonl`` as ground truth.
+YAML recipes. Every fault transitions through ``planned``, ``applied``,
+``observed``, and ``cleared`` phases in ``<run_dir>/events.jsonl`` as ground
+truth.
+
+.. mgram:: diagrams/fault_lifecycle.mgram
+   :caption: Fault lifecycle phases recorded in events.jsonl across runner, UDP proxy, and firmware fault layers
 
 Tick-Based Determinism
 ----------------------
@@ -223,17 +227,12 @@ Control API and Ground-Truth Events
   returns ``{ ok, id, message }`` (HTTP ``404`` if unknown).
 - **Status and metrics:** ``GET /status`` exposes ``active_faults`` and
   ``GET /metrics`` exposes ``fn_fleetsim_faults_active``.
-- **``events.jsonl``:** Each fault emits ``category: "fault"`` records for:
-
-  - ``phase: "planned"`` (on add) and ``phase: "applied"`` (on activation or
-    dynamic ``joined`` endpoints).
-  - ``phase: "observed"`` for modified telemetry samples (``fault_ids``,
-    ``tick``, ``path``, ``original_value``, ``sent_value``), skipped wakeups
-    (``fault_id``, ``tick``, ``action: "missed_wakeup"``), and
-    ``source_port_change`` rebinds (``fault_id``,
-    ``action: "source_port_change"``, ``old_port``, ``new_port``). Injected
-    ``crash_loop`` kills emit ``category: "crash"`` with ``injected: true``
-    and ``fault_id``.
-  - ``phase: "cleared"`` (with ``reason: "manual" | "expired" | "completed" |
-    "selector_mismatch" | "shutdown"``), including per-endpoint
-    ``dropped_packets`` and ``delayed_packets`` summaries when non-empty.
+- **``events.jsonl`` details:** ``observed`` records include modified
+  telemetry samples (``fault_ids``, ``tick``, ``path``, ``original_value``,
+  ``sent_value``), skipped wakeups (``action: "missed_wakeup"``), and
+  ``source_port_change`` rebinds (``old_port``, ``new_port``); injected
+  ``crash_loop`` kills emit ``category: "crash"`` with ``injected: true`` and
+  ``fault_id``. ``cleared`` records include ``reason`` (``manual``,
+  ``expired``, ``completed``, ``selector_mismatch``, or ``shutdown``) and
+  per-endpoint ``dropped_packets`` and ``delayed_packets`` summaries when
+  non-empty.

@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+
+state
+size tall
+
+initial start
+
+state planned : PLANNED | CLI, YAML, or POST /faults
+
+state active : Active (events.jsonl) {
+  initial a0
+  state applied col=0 : APPLIED | selector matched | (dynamic fw_versions)
+  state observed col=1 highlight : OBSERVED | Runner: drift, stuck, spike, wakeup, crash | UDP Proxy: loss, latency, blackout, port | Firmware: FOTA, CoAP (M2c-3)
+
+  transition a0 -> applied
+  transition applied -> observed : effect fires
+  transition observed -> observed : each tick / pkt
+}
+
+state cleared : CLEARED | summary + reason
+
+transition start -> planned
+transition planned -> active : delay elapsed
+transition planned.w -> cleared.w : fault rm / | shutdown
+transition active -> cleared : TTL, completed, | or fault rm
