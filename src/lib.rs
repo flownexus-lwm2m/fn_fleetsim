@@ -1,0 +1,12 @@
+// Copyright (c) 2026 Jonas Remmert
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Standalone, vendor-neutral LwM2M fleet simulator library.
+
+pub mod backend;
+pub mod config;
+pub mod control;
+pub mod error;
+pub mod logs;
+pub mod runner;
