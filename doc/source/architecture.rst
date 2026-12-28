@@ -16,15 +16,16 @@ DeviceBackend Trait
 
 The ``DeviceBackend`` trait defines the lifecycle and control operations for a
 simulated Lightweight M2M (LwM2M) endpoint: spawning, registration, network
-disconnect and reconnect, sensor updates, queue-mode wakeups, and graceful
-teardown.
+disconnect and reconnect, generalized ``(path, value)`` telemetry updates,
+queue-mode wakeups, endpoint restart, shell command execution, log reading,
+and graceful teardown.
 
-- **NativeSimBackend (Milestone 1):** Supervises real Zephyr ``native_sim``
-  OS processes. Each process runs the full Zephyr LwM2M stack and exposes its
-  shell over a wide (512-column) PTY.
+- **NativeSimBackend (Milestone 1–2):** Supervises real Zephyr ``native_sim``
+  OS processes over plain CoAP or DTLS 1.2 (X.509 + Connection ID). Each
+  process runs the full Zephyr LwM2M stack and exposes its shell over a wide
+  (512-column) PTY.
 - **LightweightBackend (planned, Milestone 3):** Runs in-process async Rust
-  CoAP/LwM2M endpoints targeting 20,000+ concurrent devices with DTLS 1.2
-  support.
+  CoAP/LwM2M endpoints targeting 20,000+ concurrent devices.
 
 NativeSimBackend Process Supervision
 ------------------------------------
@@ -34,21 +35,37 @@ process with:
 
 - A persistent per-endpoint state directory in ``FN_FLEETSIM_STATE_DIR``
   (``<state_dir>/<endpoint>``).
+- When using ``coaps://``, a per-endpoint X.509 credential directory in
+  ``FN_FLEETSIM_CERT_DIR`` (``<certs_dir>/<endpoint>``) containing
+  ``ca-root.pem``, ``device-chain.pem``, and ``device.key``. On boot, the
+  DTLS client sets Security Object ``0/0/2 = 2`` (X.509) and exits with code
+  ``1`` if any credential file is missing or unreadable. When
+  ``tls_server_name`` is configured, it is passed in
+  ``FN_FLEETSIM_TLS_SERVER_NAME`` to set ``ZSOCK_TLS_HOSTNAME`` with full
+  peer verification even when connecting to a numeric IP address.
 - A deterministic per-endpoint ``--seed=<u32>`` argument derived from the
   global ``seed`` and endpoint index.
 - ``PR_SET_PDEATHSIG(SIGTERM)`` so child processes terminate if the simulator
   exits unexpectedly.
 
-Before starting a client, the simulator resolves the target hostname to an
-IPv4 address because the Zephyr ``native_sim`` test client does not run a DNS
-resolver. Signal handlers (``SIGINT`` and ``SIGTERM``) are installed before
-launching endpoints so startup cancels cleanly without orphaned children.
+For plain ``coap://`` targets, the simulator resolves the target hostname to
+an IPv4 address because the NoSec Zephyr client does not run a DNS resolver.
+For ``coaps://`` targets, the simulator preserves the hostname for DNS and
+TLS hostname verification (and rejects raw IP literals unless
+``tls_server_name`` is set). Signal handlers (``SIGINT`` and ``SIGTERM``) are
+installed before launching endpoints so startup cancels cleanly without
+orphaned children.
 
-Unexpected process exits increment ``crashes`` and trigger automatic restarts
-with bounded exponential backoff (1 s to 30 s, up to 5 consecutive crashes,
-reset after 60 s of uptime). Intentional restarts from ``FOTA reboot
-requested`` and ``Device reboot requested`` (LwM2M ``3/0/4``) restart the
-process cleanly without incrementing ``crashes``.
+One supervisor task per endpoint owns all spawns, manual restarts, and crash
+recovery so concurrent restarts coalesce instead of spawning duplicate
+processes. Unexpected process exits and failed restarts increment ``crashes``
+and trigger automatic restarts with bounded exponential backoff (1 s to 30 s,
+up to 5 consecutive crashes, reset after 60 s of uptime). Intentional restarts
+from ``FOTA reboot requested`` and ``Device reboot requested`` (LwM2M
+``3/0/4``) restart the process cleanly without incrementing ``crashes``.
+Manual ``net down`` state is tracked separately from churn ownership, so churn
+never overwrites manual disconnects and manual ``net down`` is re-applied
+after a restart.
 
 Shell Contract and Objects
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -72,15 +89,25 @@ Firmware Update (``5/0/*``), Temperature (``3303/0/5700``), and Humidity
    * - ``Client initialized`` (output)
      - Signals that the ``native_sim`` process has booted and accepts shell
        commands.
-   * - ``Registration complete`` (output)
-     - Marks the endpoint ``registered = true``.
+   * - ``Registration complete`` / ``Registration update complete`` (output)
+     - Sets ``registered = true`` and updates ``last_ack_at`` (RFC 3339 UTC).
    * - ``Registration failed`` / ``Registration disconnected`` /
        ``Registration deregistered`` / ``Network error`` (output)
-     - Clears ``registered = false`` so ``/status`` and ``/metrics`` reflect
-       server outages immediately.
-   * - ``FOTA reboot requested`` (output)
-     - Restarts the process with the same ``FN_FLEETSIM_STATE_DIR`` and
-       increments ``fota_reboots`` (see :doc:`fota`).
+     - Clears ``registered = false`` and emits a ``registration`` ``cleared``
+       event. Because LwM2M runs over UDP, server outages are detected after
+       the next registration update or lifetime timeout unless triggered by a
+       local ``net down`` or network error; inspect ``last_ack_at`` for
+       recency.
+   * - ``Telemetry send ack`` / ``Telemetry send rejected`` /
+       ``Telemetry send timeout`` (output)
+     - Updates ``telemetry_acked`` (and ``last_ack_at``),
+       ``telemetry_rejected``, or ``telemetry_timed_out``.
+   * - ``FOTA download started|failed|complete`` / ``FOTA reboot requested`` /
+       ``FOTA update applied`` (output)
+     - Recorded as structured ``fota`` events in ``events.jsonl``; ``FOTA
+       reboot requested`` restarts the process with the same
+       ``FN_FLEETSIM_STATE_DIR`` and increments ``fota_reboots`` (see
+       :doc:`fota`).
    * - ``Device reboot requested`` (output)
      - Emitted after LwM2M ``3/0/4`` Reboot execute flushes its CoAP ``2.04``
        ACK; restarts the process with the same ``FN_FLEETSIM_STATE_DIR``
@@ -114,9 +141,15 @@ A single Pseudo-Random Number Generator (PRNG) ``seed`` fixes per-endpoint
   endpoints continue; pass ``--fail-fast`` to abort immediately.
 - **Per-endpoint telemetry and wakeups:** Each endpoint runs its own scheduled
   task bounded by a shared concurrency semaphore (64) so a slow shell never
-  stalls other endpoints. Online endpoints report every
-  ``telemetry_interval_seconds`` (``0`` disables); ``UQ`` endpoints send
-  ``lwm2m update`` every ``queue_wakeup_seconds``.
+  stalls other endpoints. Online endpoints skip periodic telemetry sends while
+  unregistered and report every ``telemetry_interval_seconds`` (``0``
+  disables); ``UQ`` endpoints send ``lwm2m update`` every
+  ``queue_wakeup_seconds``.
+- **Observability and ground truth:** The ``axum`` control server exposes
+  status, metrics, and per-endpoint control over both TCP and a Unix domain
+  socket, while the runner appends structured lifecycle, registration, FOTA,
+  crash, churn, and control events to ``<run_dir>/events.jsonl`` (see
+  :doc:`configuration`).
 - **Rotating churn:** When ``native_sim.churn.enabled`` is ``true``, a
   rotating subset of ``count`` endpoints toggles ``net down`` for
   ``down_seconds`` every ``interval_seconds``.

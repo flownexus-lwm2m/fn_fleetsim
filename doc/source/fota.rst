@@ -5,9 +5,15 @@ Virtual-Slot FOTA
 
 ``fn_fleetsim`` tests end-to-end Lightweight M2M (LwM2M) Firmware Over-the-Air
 (FOTA) updates on Zephyr ``native_sim`` without Renode or MCUboot. Each
-simulated endpoint performs a real HTTP pull or CoAP push firmware transfer
-into a host-backed virtual slot and persists its updated firmware version
-across simulated reboots and simulator restarts.
+simulated endpoint performs a real HTTP, HTTPS mutual TLS (mTLS), or CoAP
+firmware transfer into a host-backed virtual slot and persists its updated
+firmware version across simulated reboots and simulator restarts.
+
+When built with ``overlay-dtls.conf`` (see :doc:`getting_started`), ``5/0/1``
+Package URI downloads support ``https://`` with mTLS client certificate
+authentication, Server Name Indication (SNI), and peer verification using the
+X.509 PEM credentials in ``FN_FLEETSIM_CERT_DIR``, while ``http://`` remains
+supported.
 
 .. mgram:: diagrams/fota_virtual_slot.mgram
    :caption: Virtual-slot FOTA download, state persistence, and simulated reboot sequence
@@ -20,7 +26,7 @@ Zephyr client via the ``FN_FLEETSIM_STATE_DIR`` environment variable
 (``<state_dir>/<endpoint>``, falling back to ``.`` if unset). Because
 ``state_dir`` persists across runs, endpoints keep their updated firmware
 version when the simulator restarts; pass ``--reset-state`` to ``fn_fleetsim
-run`` to clear saved state before launching.
+run`` to clear only the configured endpoint subdirectories before launching.
 
 Two files store virtual-slot state:
 
@@ -56,10 +62,13 @@ Update Sequence
 4. **Process restart:** ``NativeSimBackend`` detects ``FOTA reboot requested``
    and restarts the ``native_sim`` binary with the same
    ``FN_FLEETSIM_STATE_DIR``.
-5. **Verification:** On boot, the client loads ``fota_state.txt``, publishes
-   the new version on ``3/0/3`` (Firmware Version), sets ``5/0/5`` (Update
-   Result) to ``1`` (Updated successfully), and reports ``5/0/3 = 0`` and
-   ``5/0/5 = 1`` once ``Registration complete`` occurs.
+5. **Verification:** On boot, the client loads ``fota_state.txt``, logs
+   ``FOTA update applied version=<ver> result=<res>``, publishes the new
+   version on ``3/0/3`` (Firmware Version), sets ``5/0/5`` (Update Result) to
+   ``1`` (Updated successfully), and reports ``5/0/3 = 0`` and ``5/0/5 = 1``
+   once ``Registration complete`` occurs. Each download, failure, reboot, and
+   applied-update transition is also recorded as a structured ``fota`` event
+   in ``<run_dir>/events.jsonl``.
 
 Shell Helpers
 -------------

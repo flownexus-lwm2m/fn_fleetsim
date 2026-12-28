@@ -10,7 +10,12 @@ CLI Subcommands
 ---------------
 
 Durations accepted by ``--duration`` and ``--timeout`` support plain seconds
-(``60``) or suffixed values (``500ms``, ``60s``, ``5m``, ``2h``).
+(``60``) or suffixed values (``500ms``, ``60s``, ``5m``, ``2h``). Commands
+that query status accept ``--control`` as either a TCP address (default
+``127.0.0.1:9100``) or a Unix domain socket path (``unix:///path/to.sock``,
+``/path/to.sock``, or ``./path.sock``). Per-endpoint commands (``logs``,
+``exec``, ``restart``, ``net``) default ``--control`` to ``logs/control.sock``
+because those routes are served only over the Unix socket.
 
 .. list-table::
    :header-rows: 1
@@ -19,28 +24,44 @@ Durations accepted by ``--duration`` and ``--timeout`` support plain seconds
    * - Command
      - Description
    * - ``fn_fleetsim run -c|--config <PATH> [-t|--target <NAME>] [--server <URI>] [--online <N>] [--queue <N>] [--duration <DUR>] [--fail-fast] [--reset-state]``
-     - Starts the fleet simulator and opens the local HTTP control API. CLI
-       flags override target URI, endpoint counts, run duration, startup
-       failure handling, and state reset without editing YAML.
-   * - ``fn_fleetsim status [--control <ADDR>] [--json] [--endpoints] [--cohort <NAME>] [--state <registered|alive|down|dead>]``
-     - Queries ``GET /status`` on a running instance (default
-       ``127.0.0.1:9100``). Pass ``--endpoints`` to list per-endpoint state,
-       firmware version, and crash counts, optionally filtered by cohort or
-       state.
-   * - ``fn_fleetsim wait [--control <ADDR>] [--registered <all|N>] [--timeout <DUR>]``
-     - Waits until all or ``N`` endpoints are registered (default
+     - Starts the fleet simulator and opens the read-only TCP control server
+       and full ``0600`` Unix socket server. Passing ``--online`` without
+       ``--queue`` preserves the configured ``UQ`` count (and vice versa).
+       Passing ``--server`` updates unset default plain or DTLS binary paths.
+   * - ``fn_fleetsim status [--control <ADDR_OR_SOCK>] [--json] [--endpoints] [--cohort <NAME>] [--state <registered|alive|down|dead|starting>]``
+     - Queries ``GET /status`` on a running instance. All configured endpoints
+       are pre-populated in ``starting`` state before launch so ``total``
+       always reflects the full fleet. Pass ``--endpoints`` to list state,
+       firmware version, ``last_ack_at``, and crash counts.
+   * - ``fn_fleetsim wait [--control <ADDR_OR_SOCK>] [--registered <all|N>] [--timeout <DUR>]``
+     - Waits until all configured or ``N`` endpoints are registered (default
        ``--registered all --timeout 60s``) and exits non-zero on timeout.
+   * - ``fn_fleetsim logs <ENDPOINT> [--control <SOCK>] [--lines <N>]``
+     - Prints the last ``N`` lines (default ``100``) from the endpoint log.
+   * - ``fn_fleetsim exec <ENDPOINT> [--control <SOCK>] <COMMAND...>``
+     - Executes a shell command on the running endpoint, prints its output,
+       and exits non-zero if the endpoint is dead or the shell reports an
+       error.
+   * - ``fn_fleetsim restart <ENDPOINT> [--control <SOCK>]``
+     - Restarts a single endpoint cleanly while preserving its state
+       directory.
+   * - ``fn_fleetsim net <ENDPOINT> <up|down> [--control <SOCK>]``
+     - Sets manual network state on a single endpoint and exits non-zero on
+       failure.
    * - ``fn_fleetsim validate -c|--config <PATH> [-t|--target <NAME>]``
-     - Validates YAML schema, endpoint names, cohort counts, ``coap://``
-       scheme (plain CoAP only in Milestone 1), and that required binaries
-       exist and are executable. Exits non-zero on any error.
+     - Validates YAML schema, endpoint names, cohort counts, required
+       binaries, and (for ``coaps://``) DTLS binary capability
+       (``FN_FLEETSIM_CAP_DTLS=1``), hostname or ``tls_server_name``, and
+       per-endpoint PEM/X.509 validity, non-expiry, and key-to-certificate
+       match. Exits non-zero on any error.
 
 YAML Configuration Schema
 -------------------------
 
-All relative paths (``log_dir``, ``state_dir``, ``native_sim.binary``,
-``native_sim.queue_binary``) are resolved relative to the YAML config file's
-parent directory and absolutized before spawning child processes.
+All relative paths (``log_dir``, ``state_dir``, ``certs_dir``,
+``control_socket``, ``native_sim.binary``, ``native_sim.queue_binary``) are
+resolved relative to the YAML config file's parent directory and absolutized
+before spawning child processes.
 
 .. code-block:: yaml
 
@@ -105,18 +126,35 @@ Top-Level Keys
        omitted.
    * - ``targets.<name>.server_uri``
      - Optional
-     - Named ``coap://`` Lightweight M2M (LwM2M) server URI (``coaps://`` is
-       rejected in Milestone 1).
+     - Named ``coap://`` or ``coaps://`` (default port ``5684``, requires
+       ``certs_dir``) Lightweight M2M (LwM2M) server URI. Targets may also
+       override ``binary``, ``queue_binary``, and ``tls_server_name``.
    * - ``server_uri``
      - ``coap://127.0.0.1:5683``
      - Top-level fallback server URI when ``targets`` is not used.
+   * - ``tls_server_name``
+     - Optional
+     - Expected TLS server hostname passed in ``FN_FLEETSIM_TLS_SERVER_NAME``
+       for DTLS peer verification when connecting to a numeric IP address.
    * - ``seed``
      - ``42``
      - Unsigned 64-bit seed for per-endpoint ``--seed`` values and telemetry
        phase offsets.
    * - ``control_addr``
      - ``127.0.0.1:9100``
-     - Local HTTP bind address for ``/status`` and ``/metrics``.
+     - Local TCP HTTP bind address (read-only ``/status`` and ``/metrics``).
+   * - ``control_socket``
+     - ``$XDG_RUNTIME_DIR/fn_fleetsim/<run_id>.sock``
+     - Unix domain socket path (fallback
+       ``/tmp/fn_fleetsim-<uid>/<run_id>.sock``), created with mode ``0600``
+       and linked atomically at ``<log_dir>/control.sock``. Serves all read
+       and mutating routes.
+   * - ``certs_dir``
+     - Optional
+     - Base directory of per-endpoint X.509 PEM credentials
+       (``<certs_dir>/<endpoint>/{ca-root.pem,device-chain.pem,device.key}``)
+       passed via ``FN_FLEETSIM_CERT_DIR``. Required for ``coaps://`` targets;
+       validated for PEM syntax, non-expiry, and key-to-certificate match.
    * - ``log_dir``
      - ``logs``
      - Base directory for per-run logs (resolved relative to the config file).
@@ -124,7 +162,9 @@ Top-Level Keys
      - ``state``
      - Persistent directory for per-endpoint FOTA state
        (``<state_dir>/<endpoint>``, resolved relative to the config file).
-       Cleared on startup only when ``--reset-state`` is passed.
+       Protected by an exclusive ``flock`` (``<state_dir>/.fn_fleetsim.lock``)
+       acquired before startup modifies state or ``logs/latest``. With
+       ``--reset-state``, only configured endpoint subdirectories are removed.
    * - ``log_max_bytes``
      - ``10485760``
      - Maximum size in bytes of an active device log before rotation.
@@ -168,11 +208,13 @@ Top-Level Keys
      - Prefix used to generate endpoint names.
    * - ``binary``
      - ``firmware/zephyr-client/build/zephyr/zephyr.exe``
-     - Path to the online (``U``) ``native_sim`` executable (resolved relative
+     - Path to the online (``U``) ``native_sim`` executable (defaults to
+       ``build-dtls/zephyr/zephyr.exe`` for ``coaps://``; resolved relative
        to the config file).
    * - ``queue_binary``
      - ``firmware/zephyr-client/build-queue/zephyr/zephyr.exe``
-     - Path to the queue-mode (``UQ``) ``native_sim`` executable (resolved
+     - Path to the queue-mode (``UQ``) ``native_sim`` executable (defaults to
+       ``build-dtls-queue/zephyr/zephyr.exe`` for ``coaps://``; resolved
        relative to the config file).
    * - ``shell_prefix``
      - ``sim``
@@ -190,18 +232,21 @@ Top-Level Keys
 Local Control API
 -----------------
 
-While ``fn_fleetsim run`` is active, it serves two read-only HTTP endpoints on
-``control_addr`` (default ``127.0.0.1:9100``):
+While ``fn_fleetsim run`` is active, an ``axum`` HTTP/1.1 server binds both
+``control_addr`` (TCP, read-only) and ``control_socket`` (Unix domain socket,
+mode ``0600``, full API) before creating the run directory or updating
+``<log_dir>/latest``:
+
+Read-only routes (served on both TCP ``control_addr`` and Unix socket):
 
 - **``GET /status``:** Returns JSON containing ``uptime_seconds``, ``target``,
   ``server_uri``, ``run_dir``, ``backend``, ``endpoints`` (``total``,
   ``alive``, ``registered``, ``down``, ``online_total``, ``online_alive``,
   ``queue_total``, ``queue_alive``), ``fota_reboots``, ``crashes``,
-  ``telemetry_sent``, ``telemetry_failed``, per-cohort ``cohorts.<name>``
-  counts (``total``, ``alive``, ``registered``, ``down``), and
-  ``endpoint_details`` (per-endpoint ``endpoint``, ``mode``, ``cohort``,
-  ``tags``, ``alive``, ``registered``, ``net_down``, ``fw_version``,
-  ``fota_reboots``, ``crashes``, ``telemetry_sent``, ``telemetry_failed``).
+  ``telemetry_sent`` (queued), ``telemetry_queued``, ``telemetry_acked``,
+  ``telemetry_rejected``, ``telemetry_timed_out``, ``telemetry_failed`` (shell
+  failures), per-cohort ``cohorts.<name>`` counts, and ``endpoint_details``
+  (including ``last_ack_at`` RFC 3339 UTC timestamp per endpoint).
 - **``GET /metrics``:** Returns Prometheus 0.0.4 plain-text metrics:
 
   - ``fn_fleetsim_uptime_seconds``
@@ -210,8 +255,47 @@ While ``fn_fleetsim run`` is active, it serves two read-only HTTP endpoints on
   - ``fn_fleetsim_fota_reboots_total``
   - ``fn_fleetsim_crashes_total``
   - ``fn_fleetsim_telemetry_sent_total``,
+    ``fn_fleetsim_telemetry_queued_total``,
+    ``fn_fleetsim_telemetry_acked_total``,
+    ``fn_fleetsim_telemetry_rejected_total``,
+    ``fn_fleetsim_telemetry_timed_out_total``,
     ``fn_fleetsim_telemetry_failed_total``
   - ``fn_fleetsim_cohort_endpoints_{total,alive,registered,down}{cohort="..."}``
+
+Per-endpoint routes (served **only** on the ``0600`` Unix domain socket):
+
+- **``GET /endpoints/{name}/logs?lines=100``:** Returns
+  ``{"endpoint": "...", "lines": [...]}`` with the trailing log lines for
+  that endpoint.
+- **``POST /endpoints/{name}/restart``:** Restarts the endpoint cleanly and
+  returns ``{"ok": true, "endpoint": "...", "message": "..."}``.
+- **``POST /endpoints/{name}/net``:** Accepts ``{"state": "up" | "down"}``
+  and returns ``{"ok": true, "endpoint": "...", "message": "..."}``.
+- **``POST /endpoints/{name}/exec``:** Accepts ``{"command": "..."}`` and
+  returns ``{"ok": true, "endpoint": "...", "command": "...", "output": "..."}``.
+
+Ground-Truth Event Log
+----------------------
+
+Every run appends structured newline-delimited JSON records to
+``<run_dir>/events.jsonl``. Each line contains:
+
+- ``ts``: RFC 3339 UTC timestamp.
+- ``run_id``: Timestamped run identifier.
+- ``seed``: Global PRNG seed.
+- ``endpoint``: Optional endpoint name (omitted for fleet-wide events).
+- ``category``: One of ``lifecycle``, ``registration``, ``fota``, ``crash``,
+  ``churn``, ``control``, or ``fault``.
+- ``phase``: One of ``planned``, ``applied``, ``cleared``, or ``observed``.
+- ``detail``: Event-specific JSON payload.
+
+Recorded events include ``fleet_started`` (with endpoints, cohorts, tags,
+binary paths, and ``tls_server_name``), ``fleet_stopped``, endpoint launch
+and failures, ``registration`` ``observed`` and ``cleared`` transitions,
+structured ``fota`` events (``download_started``, ``download_failed``,
+``download_complete``, ``reboot_requested``, ``update_applied``), ``3/0/4``
+device reboots, ``crash`` events (including ``restart_failed`` and
+``giving_up``), churn toggles, and manual control actions.
 
 Log Rotation and Compression
 ----------------------------

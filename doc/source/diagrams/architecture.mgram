@@ -6,15 +6,15 @@ size medium
 block op row=0 ref=configuration : Operator | CLI / YAML
 
 node sim row=1 : fn_fleetsim {
-  component cli col=0 row=0 ref=configuration : CLI | run / status
-  component api col=1 row=0 ref=configuration : Control API | status / metrics
+  component cli col=0 row=0 ref=configuration : CLI | run / control
+  component api col=1 row=0 ref=configuration : Control API | TCP / Unix
   component core col=0 row=1 ref=architecture : Fleet Runner | Telemetry & churn
-  component logs col=1 row=1 ref=configuration : Log Writer | Rotate + gzip
+  component logs col=1 row=1 ref=configuration : Logs | gzip + JSONL
   component native col=0 row=2 highlight ref=architecture : NativeSim | DeviceBackend
   component light col=1 row=2 ref=architecture : Lightweight | DeviceBackend (M3)
 }
 
-block srv row=2 : LwM2M Server | CoAP / HTTP
+block srv row=2 : LwM2M Server | CoAP / DTLS
 
 uses op -> cli : CLI
 uses op -> api : HTTP

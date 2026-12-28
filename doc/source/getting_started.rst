@@ -49,6 +49,23 @@ The resulting executables are ``firmware/zephyr-client/build/zephyr/zephyr.exe``
 and ``firmware/zephyr-client/build-queue/zephyr/zephyr.exe``, which match the
 config-relative paths in ``examples/demo.yaml``.
 
+To enable DTLS 1.2 (X.509 with Connection ID) and HTTPS mutual TLS (mTLS)
+Firmware Over-the-Air (FOTA) downloads, build the DTLS variants with
+``overlay-dtls.conf``:
+
+.. code-block:: console
+
+   $ cd firmware/zephyr-client
+   $ west build -p always -b native_sim/native/64 -d build-dtls . -- \
+       -DEXTRA_CONF_FILE=overlay-dtls.conf
+   $ west build -p always -b native_sim/native/64 -d build-dtls-queue . -- \
+       -DEXTRA_CONF_FILE="overlay-dtls.conf;overlay-queue.conf"
+
+These produce ``firmware/zephyr-client/build-dtls/zephyr/zephyr.exe`` and
+``firmware/zephyr-client/build-dtls-queue/zephyr/zephyr.exe`` (used
+automatically as defaults when a ``coaps://`` target is configured with
+``certs_dir``).
+
 Validate and Run a Fleet
 ------------------------
 
