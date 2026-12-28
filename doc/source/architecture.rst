@@ -52,7 +52,12 @@ For plain ``coap://`` targets, the simulator resolves the target hostname to
 an IPv4 address because the NoSec Zephyr client does not run a DNS resolver.
 For ``coaps://`` targets, the simulator preserves the hostname for DNS and
 TLS hostname verification (and rejects raw IP literals unless
-``tls_server_name`` is set). Signal handlers (``SIGINT`` and ``SIGTERM``) are
+``tls_server_name`` is set). When ``udp_proxy`` is enabled (default
+``true``), each endpoint routes UDP traffic through a dedicated local
+``UdpFaultProxy`` listener (``127.0.0.1:0``) and upstream UDP socket so live
+network faults apply without restarting processes; for ``coaps://``, the
+proxy automatically propagates ``FN_FLEETSIM_TLS_SERVER_NAME`` so strict peer
+verification stays active. Signal handlers (``SIGINT`` and ``SIGTERM``) are
 installed before launching endpoints so startup cancels cleanly without
 orphaned children.
 

@@ -193,6 +193,10 @@ Top-Level Keys
      - ``[]``
      - Optional list of fault specifications loaded at startup (same schema
        as standalone YAML fault recipes; see :doc:`faults`).
+   * - ``udp_proxy``
+     - ``true``
+     - Enables the per-endpoint payload-agnostic UDP fault proxy between
+       ``native_sim`` and the LwM2M server (see :doc:`faults`).
 
 ``native_sim`` Keys
 ~~~~~~~~~~~~~~~~~~~
@@ -250,8 +254,9 @@ Read-only routes (served on both TCP ``control_addr`` and Unix socket):
   ``server_uri``, ``run_dir``, ``backend``, ``endpoints`` (``total``,
   ``alive``, ``registered``, ``down``, ``online_total``, ``online_alive``,
   ``queue_total``, ``queue_alive``), ``fota_reboots``, ``crashes``,
-  ``active_faults``, ``telemetry_sent`` (queued), ``telemetry_queued``,
-  ``telemetry_acked``,
+  ``active_faults``, ``proxy_packets_forwarded``, ``proxy_packets_dropped``,
+  ``proxy_packets_delayed``, ``proxy_port_rebinds``, ``telemetry_sent``
+  (queued), ``telemetry_queued``, ``telemetry_acked``,
   ``telemetry_rejected``, ``telemetry_timed_out``, ``telemetry_failed`` (shell
   failures), per-cohort ``cohorts.<name>`` counts, and ``endpoint_details``
   (including ``last_ack_at`` RFC 3339 UTC timestamp per endpoint).
@@ -263,6 +268,10 @@ Read-only routes (served on both TCP ``control_addr`` and Unix socket):
   - ``fn_fleetsim_fota_reboots_total``
   - ``fn_fleetsim_crashes_total``
   - ``fn_fleetsim_faults_active``
+  - ``fn_fleetsim_proxy_packets_forwarded_total``,
+    ``fn_fleetsim_proxy_packets_dropped_total``,
+    ``fn_fleetsim_proxy_packets_delayed_total``,
+    ``fn_fleetsim_proxy_port_rebinds_total``
   - ``fn_fleetsim_telemetry_sent_total``,
     ``fn_fleetsim_telemetry_queued_total``,
     ``fn_fleetsim_telemetry_acked_total``,
@@ -284,8 +293,9 @@ domain socket):
   and returns ``{"ok": true, "endpoint": "...", "message": "..."}``.
 - **``POST /endpoints/{name}/exec``:** Accepts ``{"command": "..."}`` and
   returns ``{"ok": true, "endpoint": "...", "command": "...", "output": "..."}``.
-- **``POST /faults``** / **``DELETE /faults/{id}``:** Adds or clears live
-  faults (see :doc:`faults`).
+- **``POST /faults``**, **``POST /faults/batch``**, and
+  **``DELETE /faults/{id}``:** Adds single or atomic batches of faults, or
+  clears active faults (see :doc:`faults`).
 
 Ground-Truth Event Log
 ----------------------

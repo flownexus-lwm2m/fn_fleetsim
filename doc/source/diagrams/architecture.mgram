@@ -14,7 +14,8 @@ node sim row=1 : fn_fleetsim {
   component light col=1 row=2 ref=architecture : Lightweight | DeviceBackend (M3)
 }
 
-block srv row=2 : LwM2M Server | CoAP / DTLS
+component proxy row=2 ref=faults : UDP Fault Proxy | Loss, delay, CID
+block srv row=3 : LwM2M Server | CoAP / DTLS
 
 uses op -> cli : CLI
 uses op -> api : HTTP
@@ -23,5 +24,6 @@ uses api -> core
 uses core -> native : shell
 uses core -> light : async
 uses native.e -> logs.s : logs
-link native -> srv : CoAP
-link light -> srv : CoAP
+link native -> proxy : UDP
+link light -> proxy : UDP
+link proxy -> srv : CoAP / DTLS
