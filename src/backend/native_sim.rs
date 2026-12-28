@@ -443,6 +443,25 @@ impl DeviceBackend for NativeSimBackend {
         Ok(())
     }
 
+    async fn kill_endpoint(&self, endpoint: &str) -> Result<bool, FleetSimError> {
+        let Some(node) = self.get_node(endpoint).await else {
+            return Err(FleetSimError::Backend {
+                endpoint: endpoint.to_string(),
+                message: "unknown endpoint".into(),
+            });
+        };
+        if !node.alive.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if let Ok(guard) = node.pid.lock() {
+            if let Some(pid) = *guard {
+                send_signal(pid, libc::SIGKILL);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn exec_command(
         &self,
         endpoint: &str,

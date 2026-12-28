@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! `FleetRunner`: orchestrates startup, per-endpoint telemetry & UQ wakeups,
-//! churn, TCP + Unix control API, Ground-Truth JSONL events, and clean teardown.
+//! `FleetRunner`: orchestrates startup, tick-deterministic telemetry & UQ wakeups,
+//! runner fault injection, churn, TCP + Unix control API, Ground-Truth JSONL events,
+//! and clean teardown.
 
 use crate::backend::{DeviceBackend, DeviceMode, DeviceSpec, NetOwner, TelemetrySample};
 use crate::config::{default_control_socket_path, FleetConfig};
@@ -13,6 +14,7 @@ use crate::control::{
 };
 use crate::error::FleetSimError;
 use crate::events::{EventCategory, EventLog, EventPhase};
+use crate::faults::FaultEngine;
 use crate::logs::create_run_log_dir;
 use serde_json::json;
 use std::f64::consts::TAU;
@@ -36,14 +38,24 @@ pub struct RunOptions {
 }
 
 /// Deterministic sine-wave temperature (°C) and humidity (%RH) sensor readings.
-pub fn sine_sensor_readings(elapsed_seconds: f64, phase: f64) -> TelemetrySample {
-    let angle = (TAU * elapsed_seconds / 600.0) + phase;
+pub fn sine_sensor_readings(sim_time_seconds: f64, phase: f64) -> TelemetrySample {
+    let angle = (TAU * sim_time_seconds / 600.0) + phase;
     let temperature_c = ((20.0 + 4.0 * angle.sin()) * 100.0).round() / 100.0;
     let humidity_pct = ((50.0 + 10.0 * (angle + 1.0).sin()) * 100.0).round() / 100.0;
     TelemetrySample {
         temperature_c,
         humidity_pct,
     }
+}
+
+/// Tick-deterministic sine-wave sensor readings independent of wall-clock jitter.
+pub fn sine_sensor_readings_at_tick(
+    tick: u64,
+    interval_seconds: f64,
+    phase: f64,
+) -> TelemetrySample {
+    let sim_time = (tick as f64) * interval_seconds;
+    sine_sensor_readings(sim_time, phase)
 }
 
 /// Format a concise one-line status summary for stdout logging.
@@ -72,6 +84,9 @@ pub fn format_status_line(status: &FleetStatus) -> String {
     if status.crashes > 0 {
         parts.push(format!("crashes={}", status.crashes));
     }
+    if status.active_faults > 0 {
+        parts.push(format!("faults={}", status.active_faults));
+    }
     format!("[status] {}", parts.join(" | "))
 }
 
@@ -85,6 +100,7 @@ pub struct FleetRunner {
     control_addr: SocketAddr,
     control_socket: PathBuf,
     event_log: EventLog,
+    fault_engine: FaultEngine,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     stopped: bool,
@@ -92,7 +108,7 @@ pub struct FleetRunner {
 
 impl FleetRunner {
     /// Start the control APIs (binding TCP + Unix socket), launch all configured endpoints,
-    /// and spawn background per-endpoint telemetry, UQ wakeup, and churn loops.
+    /// and spawn background per-endpoint telemetry, UQ wakeup, fault, and churn loops.
     pub async fn start(
         config: FleetConfig,
         backend: Arc<dyn DeviceBackend>,
@@ -138,6 +154,14 @@ impl FleetRunner {
         let specs = config.build_device_specs();
         backend.pre_register_endpoints(&specs).await?;
 
+        let fault_engine = FaultEngine::new(config.seed, event_log.clone());
+        if !config.faults.is_empty() {
+            let initial_snaps = backend.snapshots().await;
+            for fault in &config.faults {
+                fault_engine.add_fault(fault.clone(), &initial_snaps)?;
+            }
+        }
+
         let control_state = Arc::new(ControlState {
             started_at,
             target: config.target_name.clone(),
@@ -145,6 +169,7 @@ impl FleetRunner {
             run_dir: run_dir.display().to_string(),
             backend: Arc::clone(&backend),
             event_log: event_log.clone(),
+            fault_engine: fault_engine.clone(),
         });
 
         let latest_sock_link = config.log_dir.join("control.sock");
@@ -193,6 +218,7 @@ impl FleetRunner {
             control_addr: servers.tcp_addr,
             control_socket: servers.socket_path,
             event_log,
+            fault_engine,
             shutdown_tx,
             tasks: servers.tasks,
             stopped: false,
@@ -318,11 +344,34 @@ impl FleetRunner {
 
         if !*shutdown_rx.borrow() {
             let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_SHELL_OPS));
+            self.spawn_fault_scheduler_task();
             self.spawn_telemetry_tasks(&started_specs, Arc::clone(&semaphore));
             self.spawn_wakeup_tasks(&started_specs, semaphore);
             self.spawn_churn_task(&started_specs);
         }
         Ok(())
+    }
+
+    fn spawn_fault_scheduler_task(&mut self) {
+        let fault_engine = self.fault_engine.clone();
+        let backend = Arc::clone(&self.backend);
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                if wait_or_stop(Duration::from_millis(100), &mut shutdown_rx).await {
+                    return;
+                }
+                fault_engine.tick_lifecycle();
+                for (_fault_id, ep) in fault_engine.due_crash_endpoints() {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                    let _ = backend.kill_endpoint(&ep).await;
+                }
+            }
+        });
+        self.tasks.push(handle);
     }
 
     fn spawn_telemetry_tasks(&mut self, specs: &[DeviceSpec], semaphore: Arc<Semaphore>) {
@@ -339,12 +388,12 @@ impl FleetRunner {
         let period = Duration::from_secs_f64(period_secs);
         let count = online_specs.len();
         println!(
-            "  [telemetry] {count} online node(s) sending sine sensor data every {period_secs:.1}s (per-endpoint scheduled)"
+            "  [telemetry] {count} online node(s) sending tick-deterministic sine sensor data every {period_secs:.1}s"
         );
 
         for (idx, spec) in online_specs.into_iter().enumerate() {
             let backend = Arc::clone(&self.backend);
-            let started_at = self.started_at;
+            let fault_engine = self.fault_engine.clone();
             let mut shutdown_rx = self.shutdown_tx.subscribe();
             let sem = Arc::clone(&semaphore);
             let stagger_delay = Duration::from_secs_f64((period_secs / count as f64) * idx as f64);
@@ -355,10 +404,11 @@ impl FleetRunner {
                 if wait_or_stop(initial_delay, &mut shutdown_rx).await {
                     return;
                 }
+                let mut tick: u64 = 0;
                 loop {
-                    let sample =
-                        sine_sensor_readings(started_at.elapsed().as_secs_f64(), spec.phase);
-                    let readings = sample.to_readings();
+                    let sample = sine_sensor_readings_at_tick(tick, period_secs, spec.phase);
+                    let mut readings = sample.to_readings();
+                    fault_engine.apply_telemetry(&spec.endpoint, tick, &mut readings);
                     if let Ok(_permit) = sem.acquire().await {
                         if *shutdown_rx.borrow() {
                             return;
@@ -367,6 +417,7 @@ impl FleetRunner {
                             eprintln!("[telemetry] {}: send failed: {err}", spec.endpoint);
                         }
                     }
+                    tick = tick.wrapping_add(1);
                     if wait_or_stop(period, &mut shutdown_rx).await {
                         return;
                     }
@@ -392,12 +443,12 @@ impl FleetRunner {
         let send_telemetry = self.config.telemetry_interval_seconds > 0.0;
 
         println!(
-            "  [wakeup] {count} UQ node(s) waking every {period_secs:.1}s (per-endpoint scheduled)"
+            "  [wakeup] {count} UQ node(s) waking every {period_secs:.1}s (tick-deterministic)"
         );
 
         for (idx, spec) in uq_specs.into_iter().enumerate() {
             let backend = Arc::clone(&self.backend);
-            let started_at = self.started_at;
+            let fault_engine = self.fault_engine.clone();
             let mut shutdown_rx = self.shutdown_tx.subscribe();
             let sem = Arc::clone(&semaphore);
             let initial_delay =
@@ -407,24 +458,29 @@ impl FleetRunner {
                 if wait_or_stop(initial_delay, &mut shutdown_rx).await {
                     return;
                 }
+                let mut tick: u64 = 0;
                 loop {
-                    let readings_arr = if send_telemetry {
-                        Some(
-                            sine_sensor_readings(started_at.elapsed().as_secs_f64(), spec.phase)
-                                .to_readings(),
-                        )
-                    } else {
-                        None
-                    };
-                    if let Ok(_permit) = sem.acquire().await {
-                        if *shutdown_rx.borrow() {
-                            return;
-                        }
-                        let slice_opt = readings_arr.as_ref().map(|r| &r[..]);
-                        if let Err(err) = backend.queue_wakeup(&spec.endpoint, slice_opt).await {
-                            eprintln!("[wakeup] {}: update failed: {err}", spec.endpoint);
+                    if !fault_engine.should_miss_wakeup(&spec.endpoint, tick) {
+                        let mut readings_arr = if send_telemetry {
+                            let mut r = sine_sensor_readings_at_tick(tick, period_secs, spec.phase)
+                                .to_readings();
+                            fault_engine.apply_telemetry(&spec.endpoint, tick, &mut r);
+                            Some(r)
+                        } else {
+                            None
+                        };
+                        if let Ok(_permit) = sem.acquire().await {
+                            if *shutdown_rx.borrow() {
+                                return;
+                            }
+                            let slice_opt = readings_arr.as_mut().map(|r| &r[..]);
+                            if let Err(err) = backend.queue_wakeup(&spec.endpoint, slice_opt).await
+                            {
+                                eprintln!("[wakeup] {}: update failed: {err}", spec.endpoint);
+                            }
                         }
                     }
+                    tick = tick.wrapping_add(1);
                     if wait_or_stop(period, &mut shutdown_rx).await {
                         return;
                     }
@@ -578,7 +634,7 @@ impl FleetRunner {
         Ok(())
     }
 
-    /// Stop background tasks, control servers, and all simulated endpoints.
+    /// Stop background tasks, control servers, active faults, and all simulated endpoints.
     pub async fn stop(&mut self) {
         if self.stopped {
             return;
@@ -591,6 +647,8 @@ impl FleetRunner {
         for task in self.tasks.drain(..) {
             let _ = task.await;
         }
+
+        self.fault_engine.clear_all_on_shutdown();
 
         self.event_log.record(
             None,
@@ -622,5 +680,15 @@ mod tests {
             assert!((16.0..=24.0).contains(&s.temperature_c));
             assert!((40.0..=60.0).contains(&s.humidity_pct));
         }
+    }
+
+    #[test]
+    fn tick_based_telemetry_is_deterministic() {
+        let a = sine_sensor_readings_at_tick(5, 30.0, 1.23);
+        let b = sine_sensor_readings_at_tick(5, 30.0, 1.23);
+        assert_eq!(a.temperature_c, b.temperature_c);
+        assert_eq!(a.humidity_pct, b.humidity_pct);
+        let c = sine_sensor_readings_at_tick(6, 30.0, 1.23);
+        assert_ne!(a.temperature_c, c.temperature_c);
     }
 }

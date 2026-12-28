@@ -6,6 +6,7 @@
 
 use crate::backend::{DeviceMode, DeviceSpec};
 use crate::error::FleetSimError;
+use crate::faults::FaultSpec;
 use openssl::asn1::Asn1Time;
 use openssl::pkey::PKey;
 use openssl::x509::X509;
@@ -193,6 +194,8 @@ struct RawFleetConfig {
     #[serde(default)]
     cohorts: Vec<CohortConfig>,
     #[serde(default)]
+    faults: Vec<FaultSpec>,
+    #[serde(default)]
     native_sim: RawNativeSimConfig,
 }
 
@@ -215,6 +218,7 @@ pub struct FleetConfig {
     pub telemetry_interval_seconds: f64,
     pub status_interval_seconds: f64,
     pub cohorts: Vec<CohortConfig>,
+    pub faults: Vec<FaultSpec>,
     pub native_sim: NativeSimConfig,
 }
 
@@ -430,6 +434,10 @@ impl FleetConfig {
                 .unwrap_or_else(|| Path::new(default_queue)),
         );
 
+        for fault in &raw.faults {
+            fault.validate()?;
+        }
+
         let config = Self {
             base_dir: abs_base,
             target_name: resolved_target.name,
@@ -447,6 +455,7 @@ impl FleetConfig {
             telemetry_interval_seconds: raw.telemetry_interval_seconds,
             status_interval_seconds: raw.status_interval_seconds,
             cohorts: raw.cohorts,
+            faults: raw.faults,
             native_sim: NativeSimConfig {
                 online_count: resolved_online_count,
                 queue_count: resolved_queue_count,

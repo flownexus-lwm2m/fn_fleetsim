@@ -1,0 +1,53 @@
+# Example M2c-1 fault injection recipe for fn_fleetsim
+#
+# Apply to a running simulator via the Unix control socket:
+#   fn_fleetsim fault apply --recipe examples/fault-recipe.yaml --control logs/control.sock
+
+faults:
+  - id: indoor-temp-drift
+    type: sensor_drift
+    path: 3303/0/5700
+    rate_per_tick: 0.5
+    max_offset: 8.0
+    selector:
+      cohorts:
+        - indoor
+      percent: 50
+    delay_seconds: 5
+    duration_seconds: 300
+
+  - id: outdoor-stuck-sensor
+    type: stuck_value
+    path: 3303/0/5700
+    selector:
+      cohorts:
+        - outdoor
+      percent: 25
+    duration_seconds: 180
+
+  - id: humidity-spikes
+    type: spikes
+    path: 3304/0/5700
+    delta: 25.0
+    probability: 0.25
+    selector:
+      modes:
+        - U
+    duration_seconds: 240
+
+  - id: uq-missed-wakeups
+    type: missed_wakeup
+    probability: 0.5
+    selector:
+      modes:
+        - UQ
+    duration_seconds: 300
+
+  - id: lab-crash-loop
+    type: crash_loop
+    interval_seconds: 60.0
+    selector:
+      endpoints:
+        - sim-01
+    delay_seconds: 30
+    duration_seconds: 180

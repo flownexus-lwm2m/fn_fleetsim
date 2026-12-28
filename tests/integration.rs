@@ -5,8 +5,12 @@
 use fn_fleetsim::backend::native_sim::{NativeSimBackend, NativeSimBackendConfig};
 use fn_fleetsim::backend::{DeviceBackend, DeviceMode, DeviceSpec, NetOwner};
 use fn_fleetsim::config::FleetConfig;
-use fn_fleetsim::control::{fetch_logs, fetch_status, http_get, post_exec, post_net, post_restart};
+use fn_fleetsim::control::{
+    delete_fault, fetch_faults, fetch_logs, fetch_status, http_get, post_exec, post_fault,
+    post_net, post_restart,
+};
 use fn_fleetsim::events::{EventCategory, EventLog, EventPhase, GroundTruthEvent};
+use fn_fleetsim::faults::{FaultKind, FaultSelector, FaultSpec};
 use fn_fleetsim::logs::{LogRotationConfig, StateDirLock};
 use fn_fleetsim::runner::FleetRunner;
 use openssl::asn1::Asn1Time;
@@ -827,4 +831,148 @@ native_sim:
 
     runner.stop().await;
     coap_handle.abort();
+}
+
+#[tokio::test]
+async fn fault_injection_api_ttl_telemetry_and_events_jsonl() {
+    let dir = tempdir().unwrap();
+    let mock_u = write_mock_native_sim(dir.path(), "mock_u_fault.py", "normal");
+    let log_dir = dir.path().join("logs");
+    let state_dir = dir.path().join("state");
+
+    let yaml = format!(
+        r#"
+server_uri: coap://127.0.0.1:5683
+seed: 123
+control_addr: 127.0.0.1:0
+log_dir: "{}"
+state_dir: "{}"
+telemetry_interval_seconds: 0.2
+status_interval_seconds: 60.0
+native_sim:
+  online_count: 2
+  queue_count: 0
+  endpoint_prefix: flt
+  binary: "{}"
+  queue_binary: "{}"
+  shell_prefix: sim
+  stagger_seconds: 0.0
+"#,
+        log_dir.display(),
+        state_dir.display(),
+        mock_u.display(),
+        mock_u.display(),
+    );
+
+    let cfg = FleetConfig::from_yaml_str(&yaml, None).unwrap();
+    let run_dir = FleetRunner::prepare_run_dir(&cfg).unwrap();
+    let event_log = EventLog::open(&run_dir, cfg.seed).unwrap();
+    let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
+        online_binary: cfg.native_sim.resolved_binary(),
+        queue_binary: cfg.native_sim.resolved_queue_binary(),
+        shell_prefix: cfg.native_sim.shell_prefix.clone(),
+        run_dir: run_dir.clone(),
+        state_dir: cfg.state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
+        log_rotation: LogRotationConfig {
+            max_bytes: cfg.log_max_bytes,
+            backup_count: cfg.log_backup_count,
+            compress: cfg.compress_rotated_logs,
+        },
+        event_log: event_log.clone(),
+    }));
+
+    let mut runner = FleetRunner::start(cfg, backend, run_dir.clone(), event_log)
+        .await
+        .expect("runner start");
+
+    let tcp_addr = runner.control_addr().to_string();
+    let uds_target = format!("unix://{}", runner.control_socket().display());
+
+    // 1. TCP allows GET /faults (read-only) but rejects POST /faults.
+    assert!(fetch_faults(&tcp_addr).await.unwrap().is_empty());
+    let stuck_spec = FaultSpec {
+        id: Some("stuck-hot".into()),
+        kind: FaultKind::StuckValue {
+            path: "3303/0/5700".into(),
+            value: Some(99.5),
+        },
+        selector: FaultSelector {
+            endpoints: vec!["flt-01".into()],
+            ..Default::default()
+        },
+        delay_seconds: None,
+        duration_seconds: Some(0.5),
+    };
+    assert!(post_fault(&tcp_addr, &stuck_spec).await.is_err());
+
+    // 2. Inject via Unix socket and verify GET /faults + /status + /metrics.
+    let added = post_fault(&uds_target, &stuck_spec).await.unwrap();
+    assert!(added.ok);
+    assert_eq!(added.id, "stuck-hot");
+    assert_eq!(added.matched_endpoints, vec!["flt-01"]);
+
+    let list = fetch_faults(&tcp_addr).await.unwrap();
+    assert_eq!(list.len(), 1);
+    let st = fetch_status(&tcp_addr).await.unwrap();
+    assert_eq!(st.active_faults, 1);
+    let metrics = http_get(&tcp_addr, "/metrics").await.unwrap();
+    assert!(metrics.contains("fn_fleetsim_faults_active 1"));
+
+    // 3. Inject a second fault and delete it manually via DELETE /faults/{id}.
+    let spike_spec = FaultSpec {
+        id: Some("manual-rm".into()),
+        kind: FaultKind::Spikes {
+            path: "3303/0/5700".into(),
+            delta: 10.0,
+            probability: 1.0,
+        },
+        selector: FaultSelector {
+            endpoints: vec!["flt-02".into()],
+            ..Default::default()
+        },
+        delay_seconds: None,
+        duration_seconds: None,
+    };
+    post_fault(&uds_target, &spike_spec).await.unwrap();
+    let del = delete_fault(&uds_target, "manual-rm").await.unwrap();
+    assert!(del.ok);
+    assert!(delete_fault(&uds_target, "nonexistent").await.is_err());
+
+    // 4. Wait for telemetry sends and TTL expiry of `stuck-hot`.
+    sleep(Duration::from_millis(800)).await;
+    assert!(fetch_faults(&tcp_addr).await.unwrap().is_empty());
+
+    runner.stop().await;
+
+    // 5. Verify modified telemetry reading `99.50` was actually sent on flt-01.
+    let cmds = fs::read_to_string(state_dir.join("flt-01/commands.log")).unwrap();
+    assert!(
+        cmds.contains("sim telemetry 99.50 "),
+        "expected stuck_value 99.50 in flt-01 commands.log, got:\n{cmds}"
+    );
+
+    // 6. Verify Ground-Truth `events.jsonl` recorded planned -> applied -> cleared (manual + expired).
+    let events_raw = fs::read_to_string(run_dir.join("events.jsonl")).unwrap();
+    let events: Vec<GroundTruthEvent> = events_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(events
+        .iter()
+        .any(|e| e.category == EventCategory::Fault && e.phase == EventPhase::Planned));
+    assert!(events
+        .iter()
+        .any(|e| e.category == EventCategory::Fault && e.phase == EventPhase::Applied));
+    assert!(events.iter().any(|e| {
+        e.category == EventCategory::Fault
+            && e.phase == EventPhase::Cleared
+            && e.detail.get("reason").and_then(|v| v.as_str()) == Some("manual")
+    }));
+    assert!(events.iter().any(|e| {
+        e.category == EventCategory::Fault
+            && e.phase == EventPhase::Cleared
+            && e.detail.get("reason").and_then(|v| v.as_str()) == Some("expired")
+    }));
 }

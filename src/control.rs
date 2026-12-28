@@ -10,10 +10,11 @@
 use crate::backend::{DeviceBackend, DeviceMode, EndpointSnapshot, NetOwner};
 use crate::error::FleetSimError;
 use crate::events::{EventCategory, EventLog, EventPhase};
+use crate::faults::{FaultEngine, FaultSpec, FaultSummary};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -64,6 +65,8 @@ pub struct FleetStatus {
     pub endpoints: EndpointCounts,
     pub fota_reboots: u64,
     pub crashes: u64,
+    #[serde(default)]
+    pub active_faults: usize,
     pub telemetry_sent: u64,
     pub telemetry_failed: u64,
     #[serde(default)]
@@ -115,6 +118,25 @@ pub struct ActionResponse {
     pub message: String,
 }
 
+/// Response for `POST /faults`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaultAddResponse {
+    pub ok: bool,
+    pub id: String,
+    pub matched_endpoints: Vec<String>,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// Response for `DELETE /faults/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaultDeleteResponse {
+    pub ok: bool,
+    pub id: String,
+    pub message: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct LogsQuery {
     lines: Option<usize>,
@@ -128,6 +150,7 @@ pub struct ControlState {
     pub run_dir: String,
     pub backend: Arc<dyn DeviceBackend>,
     pub event_log: EventLog,
+    pub fault_engine: FaultEngine,
 }
 
 impl ControlState {
@@ -204,6 +227,7 @@ impl ControlState {
             endpoints,
             fota_reboots,
             crashes,
+            active_faults: self.fault_engine.active_count(),
             telemetry_sent,
             telemetry_failed,
             telemetry_queued,
@@ -221,6 +245,7 @@ fn build_readonly_router(state: Arc<ControlState>) -> Router {
     Router::new()
         .route("/status", get(handle_status))
         .route("/metrics", get(handle_metrics))
+        .route("/faults", get(handle_faults_list))
         .with_state(state)
 }
 
@@ -229,11 +254,59 @@ fn build_full_router(state: Arc<ControlState>) -> Router {
     Router::new()
         .route("/status", get(handle_status))
         .route("/metrics", get(handle_metrics))
+        .route("/faults", get(handle_faults_list).post(handle_faults_add))
+        .route("/faults/{id}", delete(handle_faults_delete))
         .route("/endpoints/{name}/logs", get(handle_endpoint_logs))
         .route("/endpoints/{name}/restart", post(handle_endpoint_restart))
         .route("/endpoints/{name}/net", post(handle_endpoint_net))
         .route("/endpoints/{name}/exec", post(handle_endpoint_exec))
         .with_state(state)
+}
+
+async fn handle_faults_list(State(state): State<Arc<ControlState>>) -> Json<Vec<FaultSummary>> {
+    Json(state.fault_engine.list_faults())
+}
+
+async fn handle_faults_add(
+    State(state): State<Arc<ControlState>>,
+    Json(spec): Json<FaultSpec>,
+) -> Response {
+    let snapshots = state.backend.snapshots().await;
+    match state.fault_engine.add_fault(spec, &snapshots) {
+        Ok(summary) => Json(FaultAddResponse {
+            ok: true,
+            id: summary.id,
+            matched_endpoints: summary.matched_endpoints,
+            active: summary.active,
+            expires_at: summary.expires_at,
+        })
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_faults_delete(
+    State(state): State<Arc<ControlState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if state.fault_engine.remove_fault(&id) {
+        Json(FaultDeleteResponse {
+            ok: true,
+            id,
+            message: "fault removed".to_string(),
+        })
+        .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("unknown fault '{id}'")})),
+        )
+            .into_response()
+    }
 }
 
 async fn handle_status(State(state): State<Arc<ControlState>>) -> Json<FleetStatus> {
@@ -427,6 +500,13 @@ pub fn render_prometheus_metrics(status: &FleetStatus) -> String {
     out.push_str("# HELP fn_fleetsim_crashes_total Cumulative unexpected endpoint crashes.\n");
     out.push_str("# TYPE fn_fleetsim_crashes_total counter\n");
     out.push_str(&format!("fn_fleetsim_crashes_total {}\n", status.crashes));
+
+    out.push_str("# HELP fn_fleetsim_faults_active Currently active injected faults.\n");
+    out.push_str("# TYPE fn_fleetsim_faults_active gauge\n");
+    out.push_str(&format!(
+        "fn_fleetsim_faults_active {}\n",
+        status.active_faults
+    ));
 
     out.push_str("# HELP fn_fleetsim_telemetry_sent_total Cumulative telemetry sends queued.\n");
     out.push_str("# TYPE fn_fleetsim_telemetry_sent_total counter\n");
@@ -723,6 +803,32 @@ pub async fn post_exec(
     let body = http_request(control, "POST", &path, Some(&payload)).await?;
     serde_json::from_str(&body)
         .map_err(|e| FleetSimError::Control(format!("invalid JSON from /exec: {e}")))
+}
+
+/// Fetch `GET /faults` from a running simulator (TCP or Unix socket).
+pub async fn fetch_faults(control: &str) -> Result<Vec<FaultSummary>, FleetSimError> {
+    let body = http_request(control, "GET", "/faults", None).await?;
+    serde_json::from_str(&body)
+        .map_err(|e| FleetSimError::Control(format!("invalid JSON from /faults: {e}")))
+}
+
+/// Send `POST /faults` to inject a fault (Unix socket).
+pub async fn post_fault(
+    control: &str,
+    spec: &FaultSpec,
+) -> Result<FaultAddResponse, FleetSimError> {
+    let payload = serde_json::to_string(spec).map_err(|e| FleetSimError::Control(e.to_string()))?;
+    let body = http_request(control, "POST", "/faults", Some(&payload)).await?;
+    serde_json::from_str(&body)
+        .map_err(|e| FleetSimError::Control(format!("invalid JSON from POST /faults: {e}")))
+}
+
+/// Send `DELETE /faults/{id}` to remove a fault (Unix socket).
+pub async fn delete_fault(control: &str, id: &str) -> Result<FaultDeleteResponse, FleetSimError> {
+    let path = format!("/faults/{id}");
+    let body = http_request(control, "DELETE", &path, None).await?;
+    serde_json::from_str(&body)
+        .map_err(|e| FleetSimError::Control(format!("invalid JSON from DELETE /faults: {e}")))
 }
 
 /// Minimal HTTP/1.1 GET helper supporting TCP and Unix domain sockets.

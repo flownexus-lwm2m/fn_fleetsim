@@ -2,21 +2,27 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use fn_fleetsim::backend::native_sim::{NativeSimBackend, NativeSimBackendConfig};
+use fn_fleetsim::backend::DeviceMode;
 use fn_fleetsim::config::{
     default_control_socket_path, parse_duration_arg, FleetConfig, DEFAULT_CONTROL_ADDR,
     DEFAULT_CONTROL_SOCK_LINK,
 };
 use fn_fleetsim::control::{
-    bind_control_listeners, fetch_logs, fetch_status, post_exec, post_net, post_restart,
+    bind_control_listeners, delete_fault, fetch_faults, fetch_logs, fetch_status, post_exec,
+    post_fault, post_net, post_restart,
 };
 use fn_fleetsim::error::FleetSimError;
 use fn_fleetsim::events::EventLog;
+use fn_fleetsim::faults::{
+    FaultKind, FaultRecipeFile, FaultSelector, FaultSpec, DEFAULT_SENSOR_PATH,
+};
 use fn_fleetsim::logs::{
     allocate_run_id, create_named_run_log_dir, LogRotationConfig, StateDirLock,
 };
 use fn_fleetsim::runner::{FleetRunner, RunOptions};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -135,6 +141,11 @@ enum Commands {
         #[arg(long, default_value = DEFAULT_CONTROL_SOCK_LINK)]
         control: String,
     },
+    /// Inject, list, remove, or apply YAML fault recipes against a running fleet.
+    Fault {
+        #[command(subcommand)]
+        action: FaultCommand,
+    },
     /// Validate a YAML fleet configuration file and verify required binaries & certificates.
     Validate {
         /// Path to the YAML fleet configuration file.
@@ -143,6 +154,134 @@ enum Commands {
         /// Target name defined under `targets:` in the YAML config.
         #[arg(short, long)]
         target: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FaultCommand {
+    /// Inject a live fault via the Unix socket control API.
+    Add {
+        #[command(subcommand)]
+        kind: Box<FaultAddKind>,
+    },
+    /// List scheduled and active faults (TCP or Unix socket).
+    List {
+        /// Control API target (`host:port`, `unix:///path`, or `/path/to.sock`).
+        #[arg(long, default_value = DEFAULT_CONTROL_ADDR)]
+        control: String,
+        /// Print raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an active or scheduled fault by ID via the Unix socket control API.
+    Rm {
+        /// Fault ID to remove.
+        id: String,
+        /// Control Unix socket path (default: logs/control.sock).
+        #[arg(long, default_value = DEFAULT_CONTROL_SOCK_LINK)]
+        control: String,
+    },
+    /// Apply all faults from a YAML recipe file via the Unix socket control API.
+    Apply {
+        /// Path to the YAML fault recipe file.
+        #[arg(short, long)]
+        recipe: PathBuf,
+        /// Control Unix socket path (default: logs/control.sock).
+        #[arg(long, default_value = DEFAULT_CONTROL_SOCK_LINK)]
+        control: String,
+    },
+}
+
+#[derive(Debug, Args)]
+struct FaultCommonArgs {
+    /// Optional explicit fault ID.
+    #[arg(long)]
+    id: Option<String>,
+    /// Filter by cohort name (repeatable).
+    #[arg(long = "cohort")]
+    cohorts: Vec<String>,
+    /// Filter by tag `key=value` (repeatable).
+    #[arg(long = "tag")]
+    tags: Vec<String>,
+    /// Filter by firmware version (repeatable).
+    #[arg(long = "fw-version")]
+    fw_versions: Vec<String>,
+    /// Filter by binding mode `u` or `uq` (repeatable).
+    #[arg(long = "mode")]
+    modes: Vec<String>,
+    /// Filter by explicit endpoint name (repeatable).
+    #[arg(long = "endpoint")]
+    endpoints: Vec<String>,
+    /// Deterministic percentage of matched endpoints (`0..=100`).
+    #[arg(long)]
+    percent: Option<f64>,
+    /// Delay before activating the fault (e.g. 10s, 1m).
+    #[arg(long)]
+    delay: Option<String>,
+    /// Fault TTL duration before automatic expiry (e.g. 60s, 5m, 1h).
+    #[arg(long)]
+    duration: Option<String>,
+    /// Control Unix socket path (default: logs/control.sock).
+    #[arg(long, default_value = DEFAULT_CONTROL_SOCK_LINK)]
+    control: String,
+}
+
+#[derive(Debug, Subcommand)]
+enum FaultAddKind {
+    /// Add cumulative drift per telemetry tick to a sensor resource.
+    SensorDrift {
+        /// LwM2M resource path (default: 3303/0/5700).
+        #[arg(long, default_value = DEFAULT_SENSOR_PATH)]
+        path: String,
+        /// Drift increment added per tick.
+        #[arg(long)]
+        rate_per_tick: f64,
+        /// Optional maximum absolute drift offset.
+        #[arg(long)]
+        max_offset: Option<f64>,
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Freeze a sensor resource at a fixed value or its current latched reading.
+    StuckValue {
+        /// LwM2M resource path (default: 3303/0/5700).
+        #[arg(long, default_value = DEFAULT_SENSOR_PATH)]
+        path: String,
+        /// Fixed sensor value (omit to latch the current reading).
+        #[arg(long)]
+        value: Option<f64>,
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Inject deterministic probabilistic outlier spikes on a sensor resource.
+    Spikes {
+        /// LwM2M resource path (default: 3303/0/5700).
+        #[arg(long, default_value = DEFAULT_SENSOR_PATH)]
+        path: String,
+        /// Spike offset added when triggered.
+        #[arg(long)]
+        delta: f64,
+        /// Trigger probability per tick (`0.0..=1.0`).
+        #[arg(long, default_value_t = 0.25)]
+        probability: f64,
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Deterministically skip Queue Mode (UQ) wakeups.
+    MissedWakeup {
+        /// Skip probability per wakeup tick (`0.0..=1.0`, default: 1.0).
+        #[arg(long, default_value_t = 1.0)]
+        probability: f64,
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Periodically kill matched `native_sim` processes to exercise crash/restart loops.
+    CrashLoop {
+        /// Interval between kills (e.g. 30s, 1m).
+        #[arg(long)]
+        interval: String,
+        #[command(flatten)]
+        common: FaultCommonArgs,
     },
 }
 
@@ -183,8 +322,6 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
             let specs = cfg.build_device_specs();
             raise_nofile_limit(specs.len());
 
-            // B25: Lock state_dir and bind control TCP + Unix socket BEFORE mutating
-            // state_dir (--reset-state) or updating logs/latest!
             let _state_lock = StateDirLock::acquire(&cfg.state_dir)?;
             let run_id = allocate_run_id(&cfg.log_dir);
             let socket_path = cfg
@@ -193,7 +330,6 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
                 .unwrap_or_else(|| default_control_socket_path(&run_id));
             let bound = bind_control_listeners(cfg.control_addr, socket_path).await?;
 
-            // B25: On --reset-state, delete ONLY known per-endpoint subdirectories.
             if reset_state {
                 for spec in &specs {
                     let ep_state = cfg.state_dir.join(&spec.endpoint);
@@ -256,8 +392,12 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
             }
 
             println!(
-                "target={} server={} backend={} uptime={}s",
-                status.target, status.server_uri, status.backend, status.uptime_seconds
+                "target={} server={} backend={} uptime={}s active_faults={}",
+                status.target,
+                status.server_uri,
+                status.backend,
+                status.uptime_seconds,
+                status.active_faults
             );
             println!(
                 "endpoints: total={} alive={} registered={} down={} (U={}/{}, UQ={}/{}) fota_reboots={} crashes={} telemetry=queued:{}/ack:{}/rej:{}/tmo:{}/err:{}",
@@ -399,7 +539,6 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
             if !resp.output.is_empty() {
                 println!("{}", resp.output);
             }
-            // B29: Exit non-zero when the device shell reports a command error.
             if !resp.ok {
                 return Err(FleetSimError::Control(format!(
                     "command failed on {}",
@@ -426,7 +565,6 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
         } => {
             let resp = post_net(&control, &endpoint, &state).await?;
             println!("{}: {}", resp.endpoint, resp.message);
-            // B29: Exit non-zero if action could not be applied (e.g. dead endpoint).
             if !resp.ok {
                 return Err(FleetSimError::Control(format!(
                     "{}: {}",
@@ -435,6 +573,7 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
             }
             Ok(())
         }
+        Commands::Fault { action } => run_fault_command(action).await,
         Commands::Validate { config, target } => {
             let cfg = FleetConfig::load(&config, target.as_deref())?;
             cfg.validate_binaries()?;
@@ -457,6 +596,9 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
             if let Some(ref sni) = cfg.tls_server_name {
                 println!("  TLS SNI:      {sni}");
             }
+            if !cfg.faults.is_empty() {
+                println!("  Faults:       {} configured", cfg.faults.len());
+            }
             println!(
                 "  Log dir:      {} (max={}B, backups={}, gzip={})",
                 cfg.log_dir.display(),
@@ -467,6 +609,178 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
             Ok(())
         }
     }
+}
+
+async fn run_fault_command(action: FaultCommand) -> Result<(), FleetSimError> {
+    match action {
+        FaultCommand::Add { kind } => {
+            let (fault_kind, common) = match *kind {
+                FaultAddKind::SensorDrift {
+                    path,
+                    rate_per_tick,
+                    max_offset,
+                    common,
+                } => (
+                    FaultKind::SensorDrift {
+                        path,
+                        rate_per_tick,
+                        max_offset,
+                    },
+                    common,
+                ),
+                FaultAddKind::StuckValue {
+                    path,
+                    value,
+                    common,
+                } => (FaultKind::StuckValue { path, value }, common),
+                FaultAddKind::Spikes {
+                    path,
+                    delta,
+                    probability,
+                    common,
+                } => (
+                    FaultKind::Spikes {
+                        path,
+                        delta,
+                        probability,
+                    },
+                    common,
+                ),
+                FaultAddKind::MissedWakeup {
+                    probability,
+                    common,
+                } => (FaultKind::MissedWakeup { probability }, common),
+                FaultAddKind::CrashLoop { interval, common } => {
+                    let dur = parse_duration_arg(&interval)?;
+                    (
+                        FaultKind::CrashLoop {
+                            interval_seconds: dur.as_secs_f64(),
+                        },
+                        common,
+                    )
+                }
+            };
+
+            let selector = build_selector(&common)?;
+            let delay_seconds = match common.delay {
+                Some(ref d) => Some(parse_duration_arg(d)?.as_secs_f64()),
+                None => None,
+            };
+            let duration_seconds = match common.duration {
+                Some(ref d) => Some(parse_duration_arg(d)?.as_secs_f64()),
+                None => None,
+            };
+            let spec = FaultSpec {
+                id: common.id,
+                kind: fault_kind,
+                selector,
+                delay_seconds,
+                duration_seconds,
+            };
+            spec.validate()?;
+
+            let resp = post_fault(&common.control, &spec).await?;
+            println!(
+                "fault {} ({}) matched {} endpoint(s): {}",
+                resp.id,
+                if resp.active { "active" } else { "scheduled" },
+                resp.matched_endpoints.len(),
+                resp.matched_endpoints.join(", ")
+            );
+            if let Some(exp) = resp.expires_at {
+                println!("  expires_at: {exp}");
+            }
+            if !resp.ok {
+                return Err(FleetSimError::Control(format!(
+                    "failed to add fault {}",
+                    resp.id
+                )));
+            }
+            Ok(())
+        }
+        FaultCommand::List { control, json } => {
+            let faults = fetch_faults(&control).await?;
+            if json {
+                let text = serde_json::to_string_pretty(&faults)
+                    .map_err(|e| FleetSimError::Control(e.to_string()))?;
+                println!("{text}");
+                return Ok(());
+            }
+            if faults.is_empty() {
+                println!("No scheduled or active faults.");
+                return Ok(());
+            }
+            println!(
+                "{:<20} {:<15} {:<10} {:<9} {:<24}",
+                "ID", "TYPE", "STATE", "MATCHED", "EXPIRES_AT"
+            );
+            for f in faults {
+                println!(
+                    "{:<20} {:<15} {:<10} {:<9} {:<24}",
+                    f.id,
+                    f.kind.kind_name(),
+                    if f.active { "active" } else { "scheduled" },
+                    f.matched_endpoints.len(),
+                    f.expires_at.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+        FaultCommand::Rm { id, control } => {
+            let resp = delete_fault(&control, &id).await?;
+            println!("{}: {}", resp.id, resp.message);
+            if !resp.ok {
+                return Err(FleetSimError::Control(format!(
+                    "{}: {}",
+                    resp.id, resp.message
+                )));
+            }
+            Ok(())
+        }
+        FaultCommand::Apply { recipe, control } => {
+            let file = FaultRecipeFile::load(&recipe)?;
+            for spec in &file.faults {
+                let resp = post_fault(&control, spec).await?;
+                println!(
+                    "applied {} ({}) -> {} endpoint(s)",
+                    resp.id,
+                    if resp.active { "active" } else { "scheduled" },
+                    resp.matched_endpoints.len()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn build_selector(common: &FaultCommonArgs) -> Result<FaultSelector, FleetSimError> {
+    let mut tags = BTreeMap::new();
+    for raw in &common.tags {
+        let (k, v) = raw.split_once('=').ok_or_else(|| {
+            FleetSimError::Config(format!("invalid --tag '{raw}' (expected key=value)"))
+        })?;
+        tags.insert(k.to_string(), v.to_string());
+    }
+    let mut modes = Vec::new();
+    for raw in &common.modes {
+        match raw.to_ascii_uppercase().as_str() {
+            "U" => modes.push(DeviceMode::U),
+            "UQ" => modes.push(DeviceMode::UQ),
+            _ => {
+                return Err(FleetSimError::Config(format!(
+                    "invalid --mode '{raw}' (expected 'u' or 'uq')"
+                )));
+            }
+        }
+    }
+    Ok(FaultSelector {
+        cohorts: common.cohorts.clone(),
+        tags,
+        fw_versions: common.fw_versions.clone(),
+        modes,
+        endpoints: common.endpoints.clone(),
+        percent: common.percent,
+    })
 }
 
 fn spawn_signal_watcher(shutdown_tx: watch::Sender<bool>) -> Result<(), FleetSimError> {

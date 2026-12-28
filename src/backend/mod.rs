@@ -155,6 +155,9 @@ pub trait DeviceBackend: Send + Sync {
     /// Restart an individual endpoint cleanly (preserving persisted state).
     async fn restart_endpoint(&self, endpoint: &str) -> Result<(), FleetSimError>;
 
+    /// Force-kill an endpoint's process (`SIGKILL`) to simulate an unexpected crash (M2c-1 `crash_loop`).
+    async fn kill_endpoint(&self, endpoint: &str) -> Result<bool, FleetSimError>;
+
     /// Execute a raw shell command on an endpoint and return success flag + output lines.
     async fn exec_command(
         &self,
