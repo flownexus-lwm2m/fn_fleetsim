@@ -194,6 +194,124 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_fota,
 		      cmd_fota_report, 3, 0),
 	SHELL_SUBCMD_SET_END);
 
+static int cmd_fault_fota_stall(const struct shell *sh, size_t argc, char **argv)
+{
+	uint32_t abort_after_ms = 0;
+
+	if (argc > 1) {
+		char *end;
+		unsigned long val = strtoul(argv[1], &end, 10);
+
+		if (end == argv[1] || *end != '\0' || val > 3600000UL) {
+			shell_error(sh, "invalid abort_after_ms: %s", argv[1]);
+			return -EINVAL;
+		}
+		abort_after_ms = (uint32_t)val;
+	}
+
+	sim_fault_set_fota_stall(abort_after_ms);
+	shell_print(sh, "fota-stall enabled (abort_after_ms=%u)", abort_after_ms);
+	return 0;
+}
+
+static int cmd_fault_fota_corrupt(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	sim_fault_set_fota_corrupt();
+	shell_print(sh, "fota-corrupt enabled");
+	return 0;
+}
+
+static int cmd_fault_fota_rollback(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	sim_fault_set_fota_rollback();
+	shell_print(sh, "fota-rollback enabled");
+	return 0;
+}
+
+static int cmd_fault_coap_error(const struct shell *sh, size_t argc, char **argv)
+{
+	char *end;
+	unsigned long code = strtoul(argv[1], &end, 10);
+	int ret;
+
+	ARG_UNUSED(argc);
+
+	if (end == argv[1] || *end != '\0' || (code != 500UL && code != 501UL && code != 503UL)) {
+		shell_error(sh, "invalid coap error code: %s (expected 500, 501, or 503)", argv[1]);
+		return -EINVAL;
+	}
+
+	ret = sim_fault_set_coap_error((uint16_t)code);
+	if (ret == 0) {
+		shell_print(sh, "coap-error enabled (code=%lu)", code);
+	}
+	return ret;
+}
+
+static int cmd_fault_clear(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	sim_fault_clear_all();
+	shell_print(sh, "faults cleared");
+	return 0;
+}
+
+static int cmd_fault_status(const struct shell *sh, size_t argc, char **argv)
+{
+	struct sim_fault_state fs;
+	bool any = false;
+
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	sim_fault_get_state(&fs);
+	if (fs.fota_stall) {
+		shell_print(sh, "fota-stall abort_after_ms=%u", fs.fota_stall_abort_ms);
+		any = true;
+	}
+	if (fs.fota_corrupt) {
+		shell_print(sh, "fota-corrupt");
+		any = true;
+	}
+	if (fs.fota_rollback) {
+		shell_print(sh, "fota-rollback");
+		any = true;
+	}
+	if (fs.coap_error_code != 0U) {
+		shell_print(sh, "coap-error code=%u", fs.coap_error_code);
+		any = true;
+	}
+	if (!any) {
+		shell_print(sh, "none");
+	}
+	return 0;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(sub_fault,
+	SHELL_CMD_ARG(fota-stall, NULL,
+		      "fota-stall [abort_after_ms]\nStall FOTA download (0=indefinite, >0=abort with result=4)",
+		      cmd_fault_fota_stall, 1, 1),
+	SHELL_CMD_ARG(fota-corrupt, NULL,
+		      "Fail FOTA integrity verification with RESULT_INTEGRITY_FAILED (5)",
+		      cmd_fault_fota_corrupt, 1, 0),
+	SHELL_CMD_ARG(fota-rollback, NULL,
+		      "Boot into new FOTA version, then roll back to old version with result=8",
+		      cmd_fault_fota_rollback, 1, 0),
+	SHELL_CMD_ARG(coap-error, NULL,
+		      "coap-error <500|503>\nReturn CoAP 5.00/5.03 error on execute/write callbacks",
+		      cmd_fault_coap_error, 2, 0),
+	SHELL_CMD_ARG(clear, NULL, "Clear all active firmware faults", cmd_fault_clear, 1, 0),
+	SHELL_CMD_ARG(status, NULL, "Show active firmware faults", cmd_fault_status, 1, 0),
+	SHELL_SUBCMD_SET_END);
+
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_sim,
 	SHELL_CMD_ARG(start, NULL,
 		      "start [endpoint [server_uri [rng_skip]]]\nStart the LwM2M RD client",
@@ -205,6 +323,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_sim,
 		      "telemetry <temp> <humidity>\nWrite 3303/0/5700 & 3304/0/5700 and send both",
 		      cmd_telemetry, 3, 0),
 	SHELL_CMD(fota, &sub_fota, "Firmware Update helpers", NULL),
+	SHELL_CMD(fault, &sub_fault, "Inject firmware and FOTA faults", NULL),
 	SHELL_SUBCMD_SET_END);
 
 SHELL_CMD_REGISTER(sim, &sub_sim, "Simulator client commands", NULL);

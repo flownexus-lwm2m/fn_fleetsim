@@ -40,13 +40,22 @@ LOG_MODULE_REGISTER(sim_fota, LOG_LEVEL_INF);
 #define FOTA_STATE_FILENAME "fota_state.txt"
 #define FOTA_STATE_TMP_FILENAME "fota_state.txt.tmp"
 
+#define FOTA_WORKQ_STACK_SIZE 4096
+#define FOTA_WORKQ_PRIORITY K_PRIO_PREEMPT(7)
+
+K_THREAD_STACK_DEFINE(fota_workq_stack, FOTA_WORKQ_STACK_SIZE);
+static struct k_work_q fota_workq;
+
 struct download_ctx {
 	FILE *slot_fp;
 	size_t payload_len;
 	int http_status;
 	int io_err;
+	uint32_t my_gen;
 	bool completed;
 	bool cancelled;
+	bool stall_handled;
+	bool stalled_aborted;
 };
 
 struct fota_ctx {
@@ -56,6 +65,8 @@ struct fota_ctx {
 	struct download_ctx dl;
 	FILE *push_fp;
 	uint8_t pending_boot_result;
+	bool rollback_pending;
+	char rollback_to[SIM_FW_VER_MAX_LEN];
 	uint32_t generation;
 	bool cancel_requested;
 	int active_sock;
@@ -113,7 +124,8 @@ static int build_state_path(char *out, size_t out_len, const char *filename)
 	return 0;
 }
 
-static int save_fota_state(const char *fw_version, uint8_t update_result)
+static int save_fota_state_full(const char *fw_version, uint8_t update_result,
+				const char *rollback_to, bool rollback_pending)
 {
 	char tmp_path[FOTA_PATH_MAX_LEN];
 	char final_path[FOTA_PATH_MAX_LEN];
@@ -138,8 +150,15 @@ static int save_fota_state(const char *fw_version, uint8_t update_result)
 		return -errno;
 	}
 
-	if (fprintf(fp, "fw_version=%s\nupdate_result=%u\n", fw_version, update_result) < 0 ||
-	    fflush(fp) != 0) {
+	if (rollback_pending && rollback_to != NULL && rollback_to[0] != '\0') {
+		ret = fprintf(fp, "fw_version=%s\nupdate_result=%u\nrollback_to=%s\nrollback_pending=1\n",
+			      fw_version, update_result, rollback_to);
+	} else {
+		ret = fprintf(fp, "fw_version=%s\nupdate_result=%u\nrollback_pending=0\n",
+			      fw_version, update_result);
+	}
+
+	if (ret < 0 || fflush(fp) != 0) {
 		int err = -errno;
 
 		fclose(fp);
@@ -156,6 +175,45 @@ static int save_fota_state(const char *fw_version, uint8_t update_result)
 	return 0;
 }
 
+static int save_fota_state(const char *fw_version, uint8_t update_result)
+{
+	return save_fota_state_full(fw_version, update_result, NULL, false);
+}
+
+static void fota_reboot_now(void)
+{
+	LOG_PANIC();
+	fflush(stdout);
+	k_msleep(100);
+#if defined(CONFIG_ARCH_POSIX)
+	posix_exit(0);
+#else
+	sys_reboot(SYS_REBOOT_COLD);
+#endif
+}
+
+static void rollback_work_handler(struct k_work *work)
+{
+	const char *bad_ver = device_get_firmware_version();
+	int ret;
+
+	ARG_UNUSED(work);
+
+	if (!fota.rollback_pending || fota.rollback_to[0] == '\0') {
+		return;
+	}
+
+	LOG_WRN("FOTA rollback triggered from=%s to=%s", bad_ver, fota.rollback_to);
+	ret = save_fota_state_full(fota.rollback_to, RESULT_UPDATE_FAILED, NULL, false);
+	if (ret < 0) {
+		LOG_ERR("Failed to persist rollback state (%d)", ret);
+	}
+	LOG_INF("FOTA reboot requested old=%s new=%s", bad_ver, fota.rollback_to);
+	fota_reboot_now();
+}
+
+static K_WORK_DELAYABLE_DEFINE(rollback_work, rollback_work_handler);
+
 static void trim_eol(char *s)
 {
 	size_t len = strlen(s);
@@ -171,8 +229,10 @@ static void load_fota_state(void)
 	char state_path[FOTA_PATH_MAX_LEN];
 	char line[128];
 	char loaded_ver[SIM_FW_VER_MAX_LEN] = {0};
+	char loaded_rollback_to[SIM_FW_VER_MAX_LEN] = {0};
 	unsigned long loaded_result = 0;
 	bool has_result = false;
+	bool loaded_rollback_pending = false;
 	FILE *fp;
 
 	if (build_state_path(state_path, sizeof(state_path), FOTA_STATE_FILENAME) < 0) {
@@ -197,6 +257,11 @@ static void load_fota_state(void)
 				loaded_result = val;
 				has_result = true;
 			}
+		} else if (strncmp(line, "rollback_to=", 12) == 0 && line[12] != '\0') {
+			strncpy(loaded_rollback_to, line + 12, sizeof(loaded_rollback_to) - 1);
+			loaded_rollback_to[sizeof(loaded_rollback_to) - 1] = '\0';
+		} else if (strncmp(line, "rollback_pending=", 17) == 0) {
+			loaded_rollback_pending = (strcmp(line + 17, "1") == 0);
 		}
 	}
 	fclose(fp);
@@ -210,6 +275,14 @@ static void load_fota_state(void)
 		} else {
 			LOG_INF("Loaded persisted firmware version: %s", loaded_ver);
 		}
+	}
+
+	if (loaded_rollback_pending && loaded_rollback_to[0] != '\0') {
+		fota.rollback_pending = true;
+		strncpy(fota.rollback_to, loaded_rollback_to, sizeof(fota.rollback_to) - 1);
+		fota.rollback_to[sizeof(fota.rollback_to) - 1] = '\0';
+		LOG_WRN("Pending FOTA rollback armed: %s -> %s (waiting for registration)",
+			device_get_firmware_version(), fota.rollback_to);
 	}
 
 	if (has_result && loaded_result != RESULT_DEFAULT) {
@@ -296,6 +369,9 @@ void fota_on_registration_complete(void)
 	if (fota.pending_boot_result != RESULT_DEFAULT) {
 		k_work_submit(&boot_report_work);
 	}
+	if (fota.rollback_pending) {
+		k_work_reschedule(&rollback_work, K_SECONDS(2));
+	}
 }
 
 static int parse_http_uri(const char *uri, char *host, size_t host_len,
@@ -347,21 +423,58 @@ static int parse_http_uri(const char *uri, char *host, size_t host_len,
 	return 0;
 }
 
+static bool download_is_aborted(uint32_t my_gen)
+{
+	bool aborted;
+
+	k_mutex_lock(&uri_mutex, K_FOREVER);
+	aborted = fota.cancel_requested || fota.generation != my_gen;
+	k_mutex_unlock(&uri_mutex);
+	return aborted;
+}
+
 static int http_response_cb(struct http_response *rsp, enum http_final_call final_data,
 			    void *user_data)
 {
 	struct download_ctx *ctx = user_data;
 
-	k_mutex_lock(&uri_mutex, K_FOREVER);
-	if (fota.cancel_requested) {
+	if (download_is_aborted(ctx->my_gen)) {
 		ctx->cancelled = true;
-	}
-	k_mutex_unlock(&uri_mutex);
-	if (ctx->cancelled) {
 		return -ECANCELED;
 	}
 
 	ctx->http_status = rsp->http_status_code;
+
+	/* Stall mid-transfer after receiving HTTP headers / first chunk (B70). */
+	if (!ctx->stall_handled && ctx->http_status == 200) {
+		struct sim_fault_state fs;
+
+		sim_fault_get_state(&fs);
+		if (fs.fota_stall) {
+			int64_t start_ms = k_uptime_get();
+
+			ctx->stall_handled = true;
+			LOG_WRN("FOTA fault triggered kind=stall");
+			while (true) {
+				if (download_is_aborted(ctx->my_gen)) {
+					ctx->cancelled = true;
+					return -ECANCELED;
+				}
+				sim_fault_get_state(&fs);
+				if (!fs.fota_stall) {
+					break;
+				}
+				if (fs.fota_stall_abort_ms > 0U &&
+				    (uint64_t)(k_uptime_get() - start_ms) >=
+					    fs.fota_stall_abort_ms) {
+					ctx->stalled_aborted = true;
+					return -ETIMEDOUT;
+				}
+				k_msleep(50);
+			}
+		}
+	}
+
 	if (ctx->http_status == 200 && ctx->io_err == 0 && rsp->body_frag_len > 0) {
 		if (ctx->slot_fp == NULL) {
 			ctx->io_err = -EIO;
@@ -410,7 +523,8 @@ static int open_fota_socket(const char *host, bool tls)
 }
 
 static int download_http_to_slot(struct download_ctx *ctx, uint8_t *recv_buf, size_t recv_buf_len,
-				 const char *host, uint16_t port, const char *path, bool tls)
+				 const char *host, uint16_t port, const char *path, bool tls,
+				 uint32_t my_gen)
 {
 	char slot_path[FOTA_PATH_MAX_LEN];
 	struct sockaddr_in addr;
@@ -419,6 +533,7 @@ static int download_http_to_slot(struct download_ctx *ctx, uint8_t *recv_buf, si
 	int ret;
 
 	memset(ctx, 0, sizeof(*ctx));
+	ctx->my_gen = my_gen;
 
 	ret = ensure_dir_exists(get_state_dir());
 	if (ret < 0) {
@@ -563,16 +678,6 @@ static int inspect_slot_header(uint8_t *hdr, size_t hdr_cap, size_t *out_len)
 	return 0;
 }
 
-static bool download_is_aborted(uint32_t my_gen)
-{
-	bool aborted;
-
-	k_mutex_lock(&uri_mutex, K_FOREVER);
-	aborted = fota.cancel_requested || fota.generation != my_gen;
-	k_mutex_unlock(&uri_mutex);
-	return aborted;
-}
-
 static void download_work_handler(struct k_work *work)
 {
 	char host[128];
@@ -582,6 +687,7 @@ static void download_work_handler(struct k_work *work)
 	uint8_t hdr[FOTA_HEADER_PEEK_LEN];
 	size_t hdr_len = 0;
 	uint32_t my_gen;
+	struct sim_fault_state fs;
 	int ret;
 
 	ARG_UNUSED(work);
@@ -606,12 +712,12 @@ static void download_work_handler(struct k_work *work)
 	fota_report_state_result(STATE_DOWNLOADING, RESULT_DEFAULT);
 
 	ret = download_http_to_slot(&fota.dl, fota.recv_buf, sizeof(fota.recv_buf), host, port,
-				    path, tls);
+				    path, tls, my_gen);
 	if (fota.dl.cancelled || download_is_aborted(my_gen)) {
 		LOG_INF("FOTA download aborted");
 		return;
 	}
-	if (ret < 0 || !fota.dl.completed) {
+	if (fota.dl.stalled_aborted || ret < 0 || !fota.dl.completed) {
 		LOG_ERR("FOTA download failed uri=%s result=%u", fota.work_uri,
 			RESULT_CONNECTION_LOST);
 		fota_report_state_result(STATE_IDLE, RESULT_CONNECTION_LOST);
@@ -634,6 +740,16 @@ static void download_work_handler(struct k_work *work)
 		fota_report_state_result(STATE_IDLE, RESULT_INTEGRITY_FAILED);
 		return;
 	}
+
+	sim_fault_get_state(&fs);
+	if (fs.fota_corrupt) {
+		LOG_WRN("FOTA fault triggered kind=corrupt");
+		LOG_ERR("FOTA download failed uri=%s result=%u", fota.work_uri,
+			RESULT_INTEGRITY_FAILED);
+		fota_report_state_result(STATE_IDLE, RESULT_INTEGRITY_FAILED);
+		return;
+	}
+
 	if (inspect_slot_header(hdr, sizeof(hdr), &hdr_len) == 0 &&
 	    slot_starts_with(hdr, hdr_len, "CORRUPT")) {
 		LOG_ERR("FOTA download failed uri=%s result=%u", fota.work_uri,
@@ -681,12 +797,18 @@ static void updating_work_handler(struct k_work *work)
 	}
 
 	const char *old_ver = device_get_firmware_version();
+	struct sim_fault_state fs;
 
 	if (next_ver[0] == '\0') {
 		bump_version(old_ver, next_ver, sizeof(next_ver));
 	}
 
-	ret = save_fota_state(next_ver, RESULT_SUCCESS);
+	sim_fault_get_state(&fs);
+	if (fs.fota_rollback) {
+		ret = save_fota_state_full(next_ver, RESULT_DEFAULT, old_ver, true);
+	} else {
+		ret = save_fota_state(next_ver, RESULT_SUCCESS);
+	}
 	if (ret < 0) {
 		LOG_ERR("Failed to persist FOTA state (%d)", ret);
 		fota_report_state_result(STATE_IDLE, RESULT_NO_STORAGE);
@@ -694,14 +816,7 @@ static void updating_work_handler(struct k_work *work)
 	}
 
 	LOG_INF("FOTA reboot requested old=%s new=%s", old_ver, next_ver);
-	LOG_PANIC();
-	fflush(stdout);
-	k_msleep(100);
-#if defined(CONFIG_ARCH_POSIX)
-	posix_exit(0);
-#else
-	sys_reboot(SYS_REBOOT_COLD);
-#endif
+	fota_reboot_now();
 }
 
 static K_WORK_DEFINE(updating_work, updating_work_handler);
@@ -766,6 +881,22 @@ static int package_write_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_
 	return 0;
 }
 
+static int package_uri_validate_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_inst_id,
+				   uint8_t *data, uint16_t data_len, bool last_block,
+				   size_t total_size, size_t offset)
+{
+	ARG_UNUSED(obj_inst_id);
+	ARG_UNUSED(res_id);
+	ARG_UNUSED(res_inst_id);
+	ARG_UNUSED(data);
+	ARG_UNUSED(data_len);
+	ARG_UNUSED(last_block);
+	ARG_UNUSED(total_size);
+	ARG_UNUSED(offset);
+
+	return sim_fault_check_coap_error();
+}
+
 static int package_uri_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_inst_id,
 			  uint8_t *data, uint16_t data_len, bool last_block, size_t total_size,
 			  size_t offset)
@@ -813,15 +944,22 @@ static int package_uri_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_in
 	fota.pending_uri[data_len] = '\0';
 	k_mutex_unlock(&uri_mutex);
 
-	k_work_submit(&download_work);
+	k_work_submit_to_queue(&fota_workq, &download_work);
 	return 0;
 }
 
 static int update_cb(uint16_t obj_inst_id, uint8_t *args, uint16_t args_len)
 {
+	int ferr;
+
 	ARG_UNUSED(obj_inst_id);
 	ARG_UNUSED(args);
 	ARG_UNUSED(args_len);
+
+	ferr = sim_fault_check_coap_error();
+	if (ferr < 0) {
+		return ferr;
+	}
 
 	LOG_INF("execute 5/0/2 (update)");
 	k_work_submit(&updating_work);
@@ -830,9 +968,19 @@ static int update_cb(uint16_t obj_inst_id, uint8_t *args, uint16_t args_len)
 
 int fota_obj_init(void)
 {
+	const struct k_work_queue_config cfg = {
+		.name = "fota_workq",
+	};
+
+	k_work_queue_init(&fota_workq);
+	k_work_queue_start(&fota_workq, fota_workq_stack, K_THREAD_STACK_SIZEOF(fota_workq_stack),
+			   FOTA_WORKQ_PRIORITY, &cfg);
+
 	load_fota_state();
 	lwm2m_firmware_set_write_cb(package_write_cb);
 	lwm2m_firmware_set_update_cb(update_cb);
+	(void)lwm2m_register_validate_callback(&LWM2M_OBJ(LWM2M_OBJECT_FIRMWARE_ID, 0, 1),
+					       package_uri_validate_cb);
 	return lwm2m_register_post_write_callback(&LWM2M_OBJ(LWM2M_OBJECT_FIRMWARE_ID, 0, 1),
 						  package_uri_cb);
 }
