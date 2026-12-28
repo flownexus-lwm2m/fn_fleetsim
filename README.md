@@ -15,6 +15,6 @@ $ target/release/fn_fleetsim wait --registered all --timeout 60s && target/relea
 
 ## Documentation
 
-Build the Sphinx documentation locally with `uv run sphinx-build -E -W doc/source doc/build/html` (see `doc/source/`).
+Build the Sphinx documentation locally with `make docs` or `uv run sphinx-build -E -W doc/source doc/build/html` (see `doc/source/`). Run `make help` for build, test, firmware, and run shortcuts.
 
 - **License:** Apache-2.0

@@ -48,6 +48,9 @@ because those routes are served only over the Unix socket.
    * - ``fn_fleetsim net <ENDPOINT> <up|down> [--control <SOCK>]``
      - Sets manual network state on a single endpoint and exits non-zero on
        failure.
+   * - ``fn_fleetsim fault <add|list|rm|apply> ...``
+     - Injects, lists, removes, or applies YAML recipes for runner-layer
+       faults (see :doc:`faults`).
    * - ``fn_fleetsim validate -c|--config <PATH> [-t|--target <NAME>]``
      - Validates YAML schema, endpoint names, cohort counts, required
        binaries, and (for ``coaps://``) DTLS binary capability
@@ -186,6 +189,10 @@ Top-Level Keys
        endpoint_prefix? }``. Endpoint names must be unique and must not
        contain whitespace, control characters, or ``/``. Ambiguous mixes of
        global and per-cohort counts are rejected during validation.
+   * - ``faults``
+     - ``[]``
+     - Optional list of fault specifications loaded at startup (same schema
+       as standalone YAML fault recipes; see :doc:`faults`).
 
 ``native_sim`` Keys
 ~~~~~~~~~~~~~~~~~~~
@@ -243,7 +250,8 @@ Read-only routes (served on both TCP ``control_addr`` and Unix socket):
   ``server_uri``, ``run_dir``, ``backend``, ``endpoints`` (``total``,
   ``alive``, ``registered``, ``down``, ``online_total``, ``online_alive``,
   ``queue_total``, ``queue_alive``), ``fota_reboots``, ``crashes``,
-  ``telemetry_sent`` (queued), ``telemetry_queued``, ``telemetry_acked``,
+  ``active_faults``, ``telemetry_sent`` (queued), ``telemetry_queued``,
+  ``telemetry_acked``,
   ``telemetry_rejected``, ``telemetry_timed_out``, ``telemetry_failed`` (shell
   failures), per-cohort ``cohorts.<name>`` counts, and ``endpoint_details``
   (including ``last_ack_at`` RFC 3339 UTC timestamp per endpoint).
@@ -254,6 +262,7 @@ Read-only routes (served on both TCP ``control_addr`` and Unix socket):
     ``fn_fleetsim_endpoints_registered``, ``fn_fleetsim_endpoints_down``
   - ``fn_fleetsim_fota_reboots_total``
   - ``fn_fleetsim_crashes_total``
+  - ``fn_fleetsim_faults_active``
   - ``fn_fleetsim_telemetry_sent_total``,
     ``fn_fleetsim_telemetry_queued_total``,
     ``fn_fleetsim_telemetry_acked_total``,
@@ -261,8 +270,10 @@ Read-only routes (served on both TCP ``control_addr`` and Unix socket):
     ``fn_fleetsim_telemetry_timed_out_total``,
     ``fn_fleetsim_telemetry_failed_total``
   - ``fn_fleetsim_cohort_endpoints_{total,alive,registered,down}{cohort="..."}``
+- **``GET /faults``:** Lists active and scheduled faults (see :doc:`faults`).
 
-Per-endpoint routes (served **only** on the ``0600`` Unix domain socket):
+Per-endpoint and fault mutation routes (served **only** on the ``0600`` Unix
+domain socket):
 
 - **``GET /endpoints/{name}/logs?lines=100``:** Returns
   ``{"endpoint": "...", "lines": [...]}`` with the trailing log lines for
@@ -273,6 +284,8 @@ Per-endpoint routes (served **only** on the ``0600`` Unix domain socket):
   and returns ``{"ok": true, "endpoint": "...", "message": "..."}``.
 - **``POST /endpoints/{name}/exec``:** Accepts ``{"command": "..."}`` and
   returns ``{"ok": true, "endpoint": "...", "command": "...", "output": "..."}``.
+- **``POST /faults``** / **``DELETE /faults/{id}``:** Adds or clears live
+  faults (see :doc:`faults`).
 
 Ground-Truth Event Log
 ----------------------

@@ -26,6 +26,8 @@ Choose the page that matches your task:
   HTTP control API, and compressed log rotation in :doc:`configuration`.
 - **Test firmware updates:** Follow the file-backed virtual-slot FOTA flow
   without Renode in :doc:`fota`.
+- **Inject faults:** Run deterministic sensor drift, stuck values, spikes,
+  missed wakeups, and crash loops with ground-truth logging in :doc:`faults`.
 
 .. toctree::
    :hidden:
@@ -35,3 +37,4 @@ Choose the page that matches your task:
    architecture
    configuration
    fota
+   faults

@@ -134,7 +134,11 @@ Fleet Loops and Scheduling
 --------------------------
 
 A single Pseudo-Random Number Generator (PRNG) ``seed`` fixes per-endpoint
-``--seed`` values and sine-wave telemetry phase offsets.
+``--seed`` values, sine-wave telemetry phase offsets, and fault randomness.
+Each endpoint drives sine telemetry from an integer ``tick`` counter
+(``sim_time = tick * telemetry_interval_seconds``) rather than wall-clock
+elapsed time so identical seeds produce identical readings (see
+:doc:`faults`).
 
 - **Staggered startup:** Endpoints launch over ``stagger_seconds``. By
   default, a failed endpoint start is logged and marked dead while remaining

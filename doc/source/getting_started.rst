@@ -140,3 +140,12 @@ Build the HTML documentation with warnings treated as errors:
 .. code-block:: console
 
    $ uv run sphinx-build -E -W doc/source doc/build/html
+
+Makefile Shortcuts
+------------------
+
+The root ``Makefile`` wraps common build, test, firmware, and run commands
+(run ``make help`` for the full list): ``make build``, ``make test``,
+``make check``, ``make docs``, ``make build-firmware``,
+``make build-firmware-dtls``, ``make build-firmware-all``, ``make validate``,
+``make run``, and ``make status``.
