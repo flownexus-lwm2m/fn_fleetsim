@@ -16,6 +16,7 @@ use crate::error::FleetSimError;
 use crate::events::{EventCategory, EventLog, EventPhase};
 use crate::faults::FaultEngine;
 use crate::logs::create_run_log_dir;
+use crate::proxy::UdpFaultProxy;
 use serde_json::json;
 use std::f64::consts::TAU;
 use std::net::SocketAddr;
@@ -101,6 +102,7 @@ pub struct FleetRunner {
     control_socket: PathBuf,
     event_log: EventLog,
     fault_engine: FaultEngine,
+    udp_proxy: Option<Arc<UdpFaultProxy>>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     stopped: bool,
@@ -114,6 +116,19 @@ impl FleetRunner {
         backend: Arc<dyn DeviceBackend>,
         run_dir: PathBuf,
         event_log: EventLog,
+    ) -> Result<Self, FleetSimError> {
+        let fault_engine = FaultEngine::new(config.seed, event_log.clone());
+        Self::start_with_faults(config, backend, run_dir, event_log, fault_engine, None).await
+    }
+
+    /// Start with an explicit `FaultEngine` and optional `UdpFaultProxy`.
+    pub async fn start_with_faults(
+        config: FleetConfig,
+        backend: Arc<dyn DeviceBackend>,
+        run_dir: PathBuf,
+        event_log: EventLog,
+        fault_engine: FaultEngine,
+        udp_proxy: Option<Arc<UdpFaultProxy>>,
     ) -> Result<Self, FleetSimError> {
         let run_id = run_dir
             .file_name()
@@ -130,6 +145,8 @@ impl FleetRunner {
             backend,
             run_dir,
             event_log,
+            fault_engine,
+            udp_proxy,
             bound,
             RunOptions::default(),
             shutdown_tx,
@@ -138,11 +155,14 @@ impl FleetRunner {
     }
 
     /// Start using pre-bound control listeners (B25) and an external `shutdown_tx` (B3).
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_with_bound(
         config: FleetConfig,
         backend: Arc<dyn DeviceBackend>,
         run_dir: PathBuf,
         event_log: EventLog,
+        fault_engine: FaultEngine,
+        udp_proxy: Option<Arc<UdpFaultProxy>>,
         bound: BoundControlListeners,
         options: RunOptions,
         shutdown_tx: watch::Sender<bool>,
@@ -154,14 +174,6 @@ impl FleetRunner {
         let specs = config.build_device_specs();
         backend.pre_register_endpoints(&specs).await?;
 
-        let fault_engine = FaultEngine::new(config.seed, event_log.clone());
-        if !config.faults.is_empty() {
-            let initial_snaps = backend.snapshots().await;
-            for fault in &config.faults {
-                fault_engine.add_fault(fault.clone(), &initial_snaps)?;
-            }
-        }
-
         let control_state = Arc::new(ControlState {
             started_at,
             target: config.target_name.clone(),
@@ -170,6 +182,7 @@ impl FleetRunner {
             backend: Arc::clone(&backend),
             event_log: event_log.clone(),
             fault_engine: fault_engine.clone(),
+            udp_proxy: udp_proxy.clone(),
         });
 
         let latest_sock_link = config.log_dir.join("control.sock");
@@ -219,6 +232,7 @@ impl FleetRunner {
             control_socket: servers.socket_path,
             event_log,
             fault_engine,
+            udp_proxy,
             shutdown_tx,
             tasks: servers.tasks,
             stopped: false,
@@ -278,7 +292,6 @@ impl FleetRunner {
         println!("  Control TCP: http://{} (read-only)", self.control_addr);
         println!("  Control UDS: {} (0600)", self.control_socket.display());
 
-        let mut started_specs = Vec::with_capacity(specs.len());
         let mut failed_count = 0usize;
 
         for (idx, spec) in specs.iter().enumerate() {
@@ -306,7 +319,6 @@ impl FleetRunner {
                         spec.endpoint,
                         spec.cohort
                     );
-                    started_specs.push(spec.clone());
                 }
                 Err(err) => {
                     failed_count += 1;
@@ -343,11 +355,20 @@ impl FleetRunner {
         }
 
         if !*shutdown_rx.borrow() {
+            // B38: Start configured fault timers AFTER fleet startup finishes.
+            if !self.config.faults.is_empty() {
+                let snaps = self.backend.snapshots().await;
+                self.fault_engine
+                    .add_faults_batch(self.config.faults.clone(), &snaps)?;
+            }
+
+            // B47: Schedule telemetry, wakeup, and churn for ALL configured endpoints
+            // (so endpoints that failed initial start work normally after manual restart).
             let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_SHELL_OPS));
             self.spawn_fault_scheduler_task();
-            self.spawn_telemetry_tasks(&started_specs, Arc::clone(&semaphore));
-            self.spawn_wakeup_tasks(&started_specs, semaphore);
-            self.spawn_churn_task(&started_specs);
+            self.spawn_telemetry_tasks(specs, Arc::clone(&semaphore));
+            self.spawn_wakeup_tasks(specs, semaphore);
+            self.spawn_churn_task(specs);
         }
         Ok(())
     }
@@ -355,6 +376,7 @@ impl FleetRunner {
     fn spawn_fault_scheduler_task(&mut self) {
         let fault_engine = self.fault_engine.clone();
         let backend = Arc::clone(&self.backend);
+        let udp_proxy = self.udp_proxy.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         let handle = tokio::spawn(async move {
@@ -363,11 +385,24 @@ impl FleetRunner {
                     return;
                 }
                 fault_engine.tick_lifecycle();
-                for (_fault_id, ep) in fault_engine.due_crash_endpoints() {
+                // B37: Re-evaluate dynamic fw_versions selectors after FOTA upgrades.
+                let snaps = backend.snapshots().await;
+                fault_engine.refresh_dynamic_selectors(&snaps);
+                for (fault_id, ep) in fault_engine.due_crash_endpoints() {
                     if *shutdown_rx.borrow() {
                         return;
                     }
-                    let _ = backend.kill_endpoint(&ep).await;
+                    let _ = backend.kill_endpoint(&ep, Some(&fault_id)).await;
+                }
+                if let Some(ref proxy) = udp_proxy {
+                    for (fault_id, ep) in fault_engine.due_port_rebind_endpoints() {
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                        if let Some((old_port, new_port)) = proxy.rebind_endpoint(&ep).await {
+                            fault_engine.record_port_rebind(&fault_id, &ep, old_port, new_port);
+                        }
+                    }
                 }
             }
         });
@@ -643,6 +678,10 @@ impl FleetRunner {
         let _ = self.shutdown_tx.send(true);
 
         let _ = self.backend.stop_all().await;
+
+        if let Some(ref proxy) = self.udp_proxy {
+            proxy.stop_all().await;
+        }
 
         for task in self.tasks.drain(..) {
             let _ = task.await;

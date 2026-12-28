@@ -306,6 +306,7 @@ dependencies = [
  "libc",
  "openssl",
  "rand",
+ "rand_chacha",
  "serde",
  "serde_json",
  "serde_yaml",

@@ -11,16 +11,18 @@ use fn_fleetsim::config::{
 };
 use fn_fleetsim::control::{
     bind_control_listeners, delete_fault, fetch_faults, fetch_logs, fetch_status, post_exec,
-    post_fault, post_net, post_restart,
+    post_fault, post_faults_batch, post_net, post_restart,
 };
 use fn_fleetsim::error::FleetSimError;
 use fn_fleetsim::events::EventLog;
 use fn_fleetsim::faults::{
-    FaultKind, FaultRecipeFile, FaultSelector, FaultSpec, DEFAULT_SENSOR_PATH,
+    FaultEngine, FaultKind, FaultRecipeFile, FaultSelector, FaultSpec, TrafficDirection,
+    DEFAULT_SENSOR_PATH,
 };
 use fn_fleetsim::logs::{
     allocate_run_id, create_named_run_log_dir, LogRotationConfig, StateDirLock,
 };
+use fn_fleetsim::proxy::UdpFaultProxy;
 use fn_fleetsim::runner::{FleetRunner, RunOptions};
 use std::collections::BTreeMap;
 use std::fs;
@@ -221,6 +223,9 @@ struct FaultCommonArgs {
     /// Fault TTL duration before automatic expiry (e.g. 60s, 5m, 1h).
     #[arg(long)]
     duration: Option<String>,
+    /// Allow adding a fault even when the selector currently matches 0 endpoints (B36).
+    #[arg(long)]
+    allow_empty: bool,
     /// Control Unix socket path (default: logs/control.sock).
     #[arg(long, default_value = DEFAULT_CONTROL_SOCK_LINK)]
     control: String,
@@ -280,6 +285,47 @@ enum FaultAddKind {
         /// Interval between kills (e.g. 30s, 1m).
         #[arg(long)]
         interval: String,
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Drop UDP packets deterministically via the per-endpoint fault proxy.
+    PacketLoss {
+        /// Packet drop probability (`0.0..=1.0`).
+        #[arg(long)]
+        probability: f64,
+        /// Traffic direction (`both`, `uplink`, `downlink`).
+        #[arg(long, default_value = "both")]
+        direction: String,
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Inject UDP latency and jitter via the per-endpoint fault proxy.
+    Latency {
+        /// Base delay in milliseconds.
+        #[arg(long)]
+        delay_ms: u64,
+        /// Optional uniform jitter in milliseconds (`[-jitter_ms, +jitter_ms]`).
+        #[arg(long, default_value_t = 0)]
+        jitter_ms: u64,
+        /// Traffic direction (`both`, `uplink`, `downlink`).
+        #[arg(long, default_value = "both")]
+        direction: String,
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Drop 100% of UDP packets in the selected direction while active.
+    Blackout {
+        /// Traffic direction (`both`, `uplink`, `downlink`).
+        #[arg(long, default_value = "both")]
+        direction: String,
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Rebind the endpoint's upstream UDP source port immediately (and periodically if `--interval` is set).
+    SourcePortChange {
+        /// Optional periodic rebind interval (e.g. 30s, 1m).
+        #[arg(long)]
+        interval: Option<String>,
         #[command(flatten)]
         common: FaultCommonArgs,
     },
@@ -344,6 +390,14 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
 
             let run_dir = create_named_run_log_dir(&cfg.log_dir, &run_id)?;
             let event_log = EventLog::open(&run_dir, cfg.seed)?;
+            let fault_engine = FaultEngine::new(cfg.seed, event_log.clone());
+            let udp_proxy = if cfg.udp_proxy {
+                Some(Arc::new(
+                    UdpFaultProxy::for_server_uri(&cfg.server_uri, fault_engine.clone()).await?,
+                ))
+            } else {
+                None
+            };
             let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
                 online_binary: cfg.native_sim.resolved_binary(),
                 queue_binary: cfg.native_sim.resolved_queue_binary(),
@@ -358,6 +412,7 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
                     compress: cfg.compress_rotated_logs,
                 },
                 event_log: event_log.clone(),
+                udp_proxy: udp_proxy.clone(),
             }));
 
             let options = RunOptions {
@@ -369,6 +424,8 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
                 backend,
                 run_dir,
                 event_log,
+                fault_engine,
+                udp_proxy,
                 bound,
                 options,
                 shutdown_tx,
@@ -659,6 +716,43 @@ async fn run_fault_command(action: FaultCommand) -> Result<(), FleetSimError> {
                         common,
                     )
                 }
+                FaultAddKind::PacketLoss {
+                    probability,
+                    direction,
+                    common,
+                } => (
+                    FaultKind::PacketLoss {
+                        probability,
+                        direction: parse_direction(&direction)?,
+                    },
+                    common,
+                ),
+                FaultAddKind::Latency {
+                    delay_ms,
+                    jitter_ms,
+                    direction,
+                    common,
+                } => (
+                    FaultKind::Latency {
+                        delay_ms,
+                        jitter_ms,
+                        direction: parse_direction(&direction)?,
+                    },
+                    common,
+                ),
+                FaultAddKind::Blackout { direction, common } => (
+                    FaultKind::Blackout {
+                        direction: parse_direction(&direction)?,
+                    },
+                    common,
+                ),
+                FaultAddKind::SourcePortChange { interval, common } => {
+                    let interval_seconds = match interval {
+                        Some(ref s) => Some(parse_duration_arg(s)?.as_secs_f64()),
+                        None => None,
+                    };
+                    (FaultKind::SourcePortChange { interval_seconds }, common)
+                }
             };
 
             let selector = build_selector(&common)?;
@@ -676,6 +770,7 @@ async fn run_fault_command(action: FaultCommand) -> Result<(), FleetSimError> {
                 selector,
                 delay_seconds,
                 duration_seconds,
+                allow_empty: common.allow_empty,
             };
             spec.validate()?;
 
@@ -739,8 +834,8 @@ async fn run_fault_command(action: FaultCommand) -> Result<(), FleetSimError> {
         }
         FaultCommand::Apply { recipe, control } => {
             let file = FaultRecipeFile::load(&recipe)?;
-            for spec in &file.faults {
-                let resp = post_fault(&control, spec).await?;
+            let responses = post_faults_batch(&control, &file).await?;
+            for resp in responses {
                 println!(
                     "applied {} ({}) -> {} endpoint(s)",
                     resp.id,
@@ -750,6 +845,17 @@ async fn run_fault_command(action: FaultCommand) -> Result<(), FleetSimError> {
             }
             Ok(())
         }
+    }
+}
+
+fn parse_direction(raw: &str) -> Result<TrafficDirection, FleetSimError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "both" => Ok(TrafficDirection::Both),
+        "uplink" => Ok(TrafficDirection::Uplink),
+        "downlink" => Ok(TrafficDirection::Downlink),
+        _ => Err(FleetSimError::Config(format!(
+            "invalid --direction '{raw}' (expected: both, uplink, downlink)"
+        ))),
     }
 }
 

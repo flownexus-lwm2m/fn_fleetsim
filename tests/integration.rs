@@ -10,8 +10,9 @@ use fn_fleetsim::control::{
     post_net, post_restart,
 };
 use fn_fleetsim::events::{EventCategory, EventLog, EventPhase, GroundTruthEvent};
-use fn_fleetsim::faults::{FaultKind, FaultSelector, FaultSpec};
+use fn_fleetsim::faults::{FaultEngine, FaultKind, FaultSelector, FaultSpec};
 use fn_fleetsim::logs::{LogRotationConfig, StateDirLock};
+use fn_fleetsim::proxy::UdpFaultProxy;
 use fn_fleetsim::runner::FleetRunner;
 use openssl::asn1::Asn1Time;
 use openssl::ec::{EcGroup, EcKey};
@@ -71,9 +72,9 @@ mode = "{mode}"
 while running:
     if trigger_at is not None and time.monotonic() >= trigger_at:
         if mode == "fota":
-            print("FOTA download started uri=http://127.0.0.1:8000/fw.bin", flush=True)
-            print("FOTA download complete uri=http://127.0.0.1:8000/fw.bin bytes=128", flush=True)
-            print("FOTA reboot requested old=1.0.0 new=2.0.0", flush=True)
+            print("\x1b[0;32mFOTA download started uri=http://127.0.0.1:8000/fw.bin\x1b[0m", flush=True)
+            print("\x1b[0;32mFOTA download complete uri=http://127.0.0.1:8000/fw.bin bytes=128\x1b[0m", flush=True)
+            print("\x1b[0;32mFOTA reboot requested old=1.0.0 new=2.0.0\x1b[0m", flush=True)
             sys.exit(0)
         elif mode == "device_reboot":
             print("Device reboot requested", flush=True)
@@ -222,6 +223,7 @@ native_sim:
             compress: cfg.compress_rotated_logs,
         },
         event_log: event_log.clone(),
+        udp_proxy: None,
     }));
 
     let mut runner = FleetRunner::start(cfg, backend, run_dir.clone(), event_log)
@@ -365,6 +367,7 @@ async fn native_sim_fota_reboot_auto_restarts_and_emits_structured_events() {
             compress: true,
         },
         event_log,
+        udp_proxy: None,
     });
 
     let spec = DeviceSpec {
@@ -403,8 +406,12 @@ async fn native_sim_fota_reboot_auto_restarts_and_emits_structured_events() {
 
     backend.stop_all().await.unwrap();
 
-    // B24: Verify structured FOTA events in events.jsonl.
+    // B24 & B40: Verify structured FOTA events in events.jsonl have no ANSI escape leaks.
     let events_raw = fs::read_to_string(run_dir.join("events.jsonl")).unwrap();
+    assert!(
+        !events_raw.contains("\\u001b"),
+        "ANSI escape leaked into events.jsonl"
+    );
     assert!(events_raw.contains("\"download_started\""));
     assert!(events_raw.contains("\"download_complete\""));
     assert!(events_raw.contains("\"reboot_requested\""));
@@ -435,6 +442,7 @@ async fn native_sim_device_reboot_and_crash_recovery() {
             compress: true,
         },
         event_log: EventLog::noop(),
+        udp_proxy: None,
     });
     backend_reboot
         .start_device(
@@ -485,6 +493,7 @@ async fn native_sim_device_reboot_and_crash_recovery() {
             compress: true,
         },
         event_log: EventLog::noop(),
+        udp_proxy: None,
     });
     backend_crash
         .start_device(
@@ -758,6 +767,12 @@ native_sim:
     cfg.validate_binaries().unwrap();
     let run_dir = FleetRunner::prepare_run_dir(&cfg).unwrap();
     let event_log = EventLog::open(&run_dir, cfg.seed).unwrap();
+    let fault_engine = FaultEngine::new(cfg.seed, event_log.clone());
+    let udp_proxy = Arc::new(
+        UdpFaultProxy::for_server_uri(&cfg.server_uri, fault_engine.clone())
+            .await
+            .unwrap(),
+    );
     let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
         online_binary: cfg.native_sim.resolved_binary(),
         queue_binary: cfg.native_sim.resolved_queue_binary(),
@@ -772,23 +787,28 @@ native_sim:
             compress: cfg.compress_rotated_logs,
         },
         event_log: event_log.clone(),
+        udp_proxy: Some(Arc::clone(&udp_proxy)),
     }));
 
-    let mut runner = FleetRunner::start(
+    let mut runner = FleetRunner::start_with_faults(
         cfg,
         Arc::clone(&backend) as Arc<dyn DeviceBackend>,
         run_dir,
         event_log,
+        fault_engine,
+        Some(udp_proxy),
     )
     .await
     .expect("real zephyr runner start");
 
     let addr = runner.control_addr().to_string();
+    let uds_target = format!("unix://{}", runner.control_socket().display());
     let mut registered = false;
     for _ in 0..60 {
         let status = fetch_status(&addr).await.unwrap();
         if status.endpoints.registered == 2
             && status.telemetry_acked >= 1
+            && status.proxy_packets_forwarded >= 4
             && coap_packets.load(Ordering::Relaxed) >= 3
         {
             registered = true;
@@ -798,11 +818,56 @@ native_sim:
     }
     assert!(
         registered,
-        "expected real U + UQ zephyr.exe to register and get Telemetry send ack (coap_packets={})",
+        "expected real U + UQ zephyr.exe to register through UDP proxy and get Telemetry send ack (coap_packets={})",
         coap_packets.load(Ordering::Relaxed)
     );
 
+    // Trigger live source_port_change fault via Unix socket and verify proxy_port_rebinds increments.
     let ep_name = format!("{long_prefix}-01");
+    let rebind_spec = FaultSpec {
+        id: Some("rebind-1".into()),
+        kind: FaultKind::SourcePortChange {
+            interval_seconds: None,
+        },
+        selector: FaultSelector {
+            endpoints: vec![ep_name.clone()],
+            ..Default::default()
+        },
+        delay_seconds: None,
+        duration_seconds: None,
+        allow_empty: false,
+    };
+    post_fault(&uds_target, &rebind_spec).await.unwrap();
+    let mut rebound = false;
+    for _ in 0..30 {
+        let st = fetch_status(&addr).await.unwrap();
+        if st.proxy_port_rebinds >= 1 {
+            rebound = true;
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        rebound,
+        "expected source_port_change to increment proxy_port_rebinds"
+    );
+    // B57: One-shot source_port_change must auto-clear once all matched endpoints rebind.
+    let mut cleared = false;
+    for _ in 0..20 {
+        if fetch_faults(&addr).await.unwrap().is_empty() {
+            cleared = true;
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        cleared,
+        "expected one-shot source_port_change to auto-clear (B57)"
+    );
+    let metrics = http_get(&addr, "/metrics").await.unwrap();
+    assert!(metrics.contains("fn_fleetsim_proxy_packets_forwarded_total "));
+    assert!(metrics.contains("fn_fleetsim_proxy_port_rebinds_total 1"));
+
     assert!(backend
         .set_network_down(&ep_name, true, NetOwner::Manual)
         .await
@@ -881,6 +946,7 @@ native_sim:
             compress: cfg.compress_rotated_logs,
         },
         event_log: event_log.clone(),
+        udp_proxy: None,
     }));
 
     let mut runner = FleetRunner::start(cfg, backend, run_dir.clone(), event_log)
@@ -904,6 +970,7 @@ native_sim:
         },
         delay_seconds: None,
         duration_seconds: Some(0.5),
+        allow_empty: false,
     };
     assert!(post_fault(&tcp_addr, &stuck_spec).await.is_err());
 
@@ -934,11 +1001,25 @@ native_sim:
         },
         delay_seconds: None,
         duration_seconds: None,
+        allow_empty: false,
     };
     post_fault(&uds_target, &spike_spec).await.unwrap();
     let del = delete_fault(&uds_target, "manual-rm").await.unwrap();
     assert!(del.ok);
     assert!(delete_fault(&uds_target, "nonexistent").await.is_err());
+
+    // B52: Network fault must be rejected when udp_proxy is disabled on this runner.
+    let net_spec = FaultSpec {
+        id: Some("no-proxy".into()),
+        kind: FaultKind::Blackout {
+            direction: fn_fleetsim::faults::TrafficDirection::Both,
+        },
+        selector: FaultSelector::default(),
+        delay_seconds: None,
+        duration_seconds: None,
+        allow_empty: false,
+    };
+    assert!(post_fault(&uds_target, &net_spec).await.is_err());
 
     // 4. Wait for telemetry sends and TTL expiry of `stuck-hot`.
     sleep(Duration::from_millis(800)).await;
@@ -965,6 +1046,12 @@ native_sim:
     assert!(events
         .iter()
         .any(|e| e.category == EventCategory::Fault && e.phase == EventPhase::Applied));
+    // B39: Verify per-sample `fault` `observed` event was recorded for modified telemetry.
+    assert!(events.iter().any(|e| {
+        e.category == EventCategory::Fault
+            && e.phase == EventPhase::Observed
+            && e.detail.get("sent_value").and_then(|v| v.as_f64()) == Some(99.5)
+    }));
     assert!(events.iter().any(|e| {
         e.category == EventCategory::Fault
             && e.phase == EventPhase::Cleared

@@ -11,4 +11,5 @@ pub mod error;
 pub mod events;
 pub mod faults;
 pub mod logs;
+pub mod proxy;
 pub mod runner;

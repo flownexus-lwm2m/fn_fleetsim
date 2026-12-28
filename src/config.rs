@@ -6,7 +6,7 @@
 
 use crate::backend::{DeviceMode, DeviceSpec};
 use crate::error::FleetSimError;
-use crate::faults::FaultSpec;
+use crate::faults::{FaultSpec, MAX_DURATION_SECONDS};
 use openssl::asn1::Asn1Time;
 use openssl::pkey::PKey;
 use openssl::x509::X509;
@@ -187,6 +187,8 @@ struct RawFleetConfig {
     log_backup_count: usize,
     #[serde(default = "default_compress_rotated_logs")]
     compress_rotated_logs: bool,
+    #[serde(default = "default_udp_proxy")]
+    udp_proxy: bool,
     #[serde(default = "default_telemetry_interval")]
     telemetry_interval_seconds: f64,
     #[serde(default = "default_status_interval")]
@@ -215,6 +217,7 @@ pub struct FleetConfig {
     pub log_max_bytes: u64,
     pub log_backup_count: usize,
     pub compress_rotated_logs: bool,
+    pub udp_proxy: bool,
     pub telemetry_interval_seconds: f64,
     pub status_interval_seconds: f64,
     pub cohorts: Vec<CohortConfig>,
@@ -434,8 +437,23 @@ impl FleetConfig {
                 .unwrap_or_else(|| Path::new(default_queue)),
         );
 
+        let mut seen_fault_ids = HashSet::new();
         for fault in &raw.faults {
             fault.validate()?;
+            // B52: Network faults require udp_proxy: true.
+            if !raw.udp_proxy && fault.kind.requires_udp_proxy() {
+                return Err(FleetSimError::Config(format!(
+                    "network fault '{}' requires udp_proxy: true",
+                    fault.kind.kind_name()
+                )));
+            }
+            if let Some(ref id) = fault.id {
+                if !seen_fault_ids.insert(id.clone()) {
+                    return Err(FleetSimError::Config(format!(
+                        "duplicate fault id '{id}' in configuration"
+                    )));
+                }
+            }
         }
 
         let config = Self {
@@ -452,6 +470,7 @@ impl FleetConfig {
             log_max_bytes: raw.log_max_bytes,
             log_backup_count: raw.log_backup_count,
             compress_rotated_logs: raw.compress_rotated_logs,
+            udp_proxy: raw.udp_proxy,
             telemetry_interval_seconds: raw.telemetry_interval_seconds,
             status_interval_seconds: raw.status_interval_seconds,
             cohorts: raw.cohorts,
@@ -1070,12 +1089,14 @@ pub fn parse_duration_arg(input: &str) -> Result<Duration, FleetSimError> {
         .trim()
         .parse()
         .map_err(|_| FleetSimError::Config(format!("invalid duration '{input}'")))?;
-    if !val.is_finite() || val <= 0.0 {
+    let secs = val * multiplier;
+    if !secs.is_finite() || secs <= 0.0 || secs > MAX_DURATION_SECONDS {
         return Err(FleetSimError::Config(format!(
-            "duration '{input}' must be > 0"
+            "duration '{input}' must be finite, > 0, and <= {MAX_DURATION_SECONDS}s (365 days)"
         )));
     }
-    Ok(Duration::from_secs_f64(val * multiplier))
+    Duration::try_from_secs_f64(secs)
+        .map_err(|_| FleetSimError::Config(format!("invalid duration '{input}'")))
 }
 
 fn parse_port(p_str: &str, uri: &str) -> Result<u16, FleetSimError> {
@@ -1109,6 +1130,9 @@ fn default_log_backup_count() -> usize {
     DEFAULT_LOG_BACKUP_COUNT
 }
 fn default_compress_rotated_logs() -> bool {
+    true
+}
+fn default_udp_proxy() -> bool {
     true
 }
 fn default_telemetry_interval() -> f64 {

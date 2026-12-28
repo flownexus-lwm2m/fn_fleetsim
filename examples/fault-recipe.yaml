@@ -1,4 +1,4 @@
-# Example M2c-1 fault injection recipe for fn_fleetsim
+# Example M2c-1 / M2c-2 fault injection recipe for fn_fleetsim
 #
 # Apply to a running simulator via the Unix control socket:
 #   fn_fleetsim fault apply --recipe examples/fault-recipe.yaml --control logs/control.sock
@@ -50,4 +50,39 @@ faults:
       endpoints:
         - sim-01
     delay_seconds: 30
+    duration_seconds: 180
+
+  - id: uplink-packet-loss
+    type: packet_loss
+    probability: 0.15
+    direction: uplink
+    selector:
+      cohorts:
+        - outdoor
+    duration_seconds: 180
+
+  - id: high-latency-jitter
+    type: latency
+    delay_ms: 250
+    jitter_ms: 50
+    direction: both
+    selector:
+      percent: 50
+    duration_seconds: 180
+
+  - id: brief-blackout
+    type: blackout
+    direction: both
+    selector:
+      endpoints:
+        - sim-02
+    delay_seconds: 60
+    duration_seconds: 30
+
+  - id: nat-rebind-cid
+    type: source_port_change
+    interval_seconds: 45.0
+    selector:
+      modes:
+        - U
     duration_seconds: 180

@@ -10,7 +10,8 @@
 use crate::backend::{DeviceBackend, DeviceMode, EndpointSnapshot, NetOwner};
 use crate::error::FleetSimError;
 use crate::events::{EventCategory, EventLog, EventPhase};
-use crate::faults::{FaultEngine, FaultSpec, FaultSummary};
+use crate::faults::{FaultEngine, FaultRecipeFile, FaultSpec, FaultSummary};
+use crate::proxy::UdpFaultProxy;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -77,6 +78,14 @@ pub struct FleetStatus {
     pub telemetry_rejected: u64,
     #[serde(default)]
     pub telemetry_timed_out: u64,
+    #[serde(default)]
+    pub proxy_packets_forwarded: u64,
+    #[serde(default)]
+    pub proxy_packets_dropped: u64,
+    #[serde(default)]
+    pub proxy_packets_delayed: u64,
+    #[serde(default)]
+    pub proxy_port_rebinds: u64,
     pub cohorts: BTreeMap<String, CohortCounts>,
     #[serde(default)]
     pub endpoint_details: Vec<EndpointSnapshot>,
@@ -151,6 +160,7 @@ pub struct ControlState {
     pub backend: Arc<dyn DeviceBackend>,
     pub event_log: EventLog,
     pub fault_engine: FaultEngine,
+    pub udp_proxy: Option<Arc<UdpFaultProxy>>,
 }
 
 impl ControlState {
@@ -218,6 +228,12 @@ impl ControlState {
             }
         }
 
+        let proxy_stats = self
+            .udp_proxy
+            .as_ref()
+            .map(|p| p.stats())
+            .unwrap_or_default();
+
         FleetStatus {
             uptime_seconds: self.started_at.elapsed().as_secs(),
             target: self.target.clone(),
@@ -234,6 +250,10 @@ impl ControlState {
             telemetry_acked,
             telemetry_rejected,
             telemetry_timed_out,
+            proxy_packets_forwarded: proxy_stats.packets_forwarded,
+            proxy_packets_dropped: proxy_stats.packets_dropped,
+            proxy_packets_delayed: proxy_stats.packets_delayed,
+            proxy_port_rebinds: proxy_stats.port_rebinds,
             cohorts,
             endpoint_details: snaps,
         }
@@ -255,6 +275,7 @@ fn build_full_router(state: Arc<ControlState>) -> Router {
         .route("/status", get(handle_status))
         .route("/metrics", get(handle_metrics))
         .route("/faults", get(handle_faults_list).post(handle_faults_add))
+        .route("/faults/batch", post(handle_faults_batch))
         .route("/faults/{id}", delete(handle_faults_delete))
         .route("/endpoints/{name}/logs", get(handle_endpoint_logs))
         .route("/endpoints/{name}/restart", post(handle_endpoint_restart))
@@ -271,6 +292,14 @@ async fn handle_faults_add(
     State(state): State<Arc<ControlState>>,
     Json(spec): Json<FaultSpec>,
 ) -> Response {
+    // B52: Reject network faults when UDP proxy is disabled.
+    if state.udp_proxy.is_none() && spec.kind.requires_udp_proxy() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("network fault '{}' requires udp_proxy: true", spec.kind.kind_name())})),
+        )
+            .into_response();
+    }
     let snapshots = state.backend.snapshots().await;
     match state.fault_engine.add_fault(spec, &snapshots) {
         Ok(summary) => Json(FaultAddResponse {
@@ -281,6 +310,45 @@ async fn handle_faults_add(
             expires_at: summary.expires_at,
         })
         .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_faults_batch(
+    State(state): State<Arc<ControlState>>,
+    Json(recipe): Json<FaultRecipeFile>,
+) -> Response {
+    if state.udp_proxy.is_none() {
+        if let Some(net_fault) = recipe.faults.iter().find(|f| f.kind.requires_udp_proxy()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("network fault '{}' requires udp_proxy: true", net_fault.kind.kind_name())})),
+            )
+                .into_response();
+        }
+    }
+    let snapshots = state.backend.snapshots().await;
+    match state
+        .fault_engine
+        .add_faults_batch(recipe.faults, &snapshots)
+    {
+        Ok(summaries) => {
+            let responses: Vec<FaultAddResponse> = summaries
+                .into_iter()
+                .map(|s| FaultAddResponse {
+                    ok: true,
+                    id: s.id,
+                    matched_endpoints: s.matched_endpoints,
+                    active: s.active,
+                    expires_at: s.expires_at,
+                })
+                .collect();
+            Json(responses).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": err.to_string()})),
@@ -382,6 +450,15 @@ async fn handle_endpoint_net(
         }
     };
 
+    let was_alive = state
+        .backend
+        .snapshots()
+        .await
+        .into_iter()
+        .find(|s| s.endpoint == name)
+        .map(|s| s.alive)
+        .unwrap_or(false);
+
     match state
         .backend
         .set_network_down(&name, down, NetOwner::Manual)
@@ -392,16 +469,19 @@ async fn handle_endpoint_net(
                 Some(&name),
                 EventCategory::Control,
                 EventPhase::Applied,
-                json!({"action": "net", "state": if down { "down" } else { "up" }, "applied": applied}),
+                json!({"action": "net", "state": if down { "down" } else { "up" }, "applied": applied, "queued": !was_alive && applied}),
             );
+            let message = if applied && !was_alive && down {
+                "queued: applies at next start".to_string()
+            } else if applied {
+                format!("network set {}", if down { "down" } else { "up" })
+            } else {
+                "endpoint is not alive".to_string()
+            };
             Json(ActionResponse {
                 ok: applied,
                 endpoint: name,
-                message: if applied {
-                    format!("network set {}", if down { "down" } else { "up" })
-                } else {
-                    "endpoint is not alive".to_string()
-                },
+                message,
             })
             .into_response()
         }
@@ -552,6 +632,42 @@ pub fn render_prometheus_metrics(status: &FleetStatus) -> String {
     out.push_str(&format!(
         "fn_fleetsim_telemetry_failed_total {}\n",
         status.telemetry_failed
+    ));
+
+    out.push_str(
+        "# HELP fn_fleetsim_proxy_packets_forwarded_total Cumulative UDP packets forwarded by the fault proxy.\n",
+    );
+    out.push_str("# TYPE fn_fleetsim_proxy_packets_forwarded_total counter\n");
+    out.push_str(&format!(
+        "fn_fleetsim_proxy_packets_forwarded_total {}\n",
+        status.proxy_packets_forwarded
+    ));
+
+    out.push_str(
+        "# HELP fn_fleetsim_proxy_packets_dropped_total Cumulative UDP packets dropped by the fault proxy.\n",
+    );
+    out.push_str("# TYPE fn_fleetsim_proxy_packets_dropped_total counter\n");
+    out.push_str(&format!(
+        "fn_fleetsim_proxy_packets_dropped_total {}\n",
+        status.proxy_packets_dropped
+    ));
+
+    out.push_str(
+        "# HELP fn_fleetsim_proxy_packets_delayed_total Cumulative UDP packets delayed by the fault proxy.\n",
+    );
+    out.push_str("# TYPE fn_fleetsim_proxy_packets_delayed_total counter\n");
+    out.push_str(&format!(
+        "fn_fleetsim_proxy_packets_delayed_total {}\n",
+        status.proxy_packets_delayed
+    ));
+
+    out.push_str(
+        "# HELP fn_fleetsim_proxy_port_rebinds_total Cumulative upstream UDP source-port rebinds.\n",
+    );
+    out.push_str("# TYPE fn_fleetsim_proxy_port_rebinds_total counter\n");
+    out.push_str(&format!(
+        "fn_fleetsim_proxy_port_rebinds_total {}\n",
+        status.proxy_port_rebinds
     ));
 
     if !status.cohorts.is_empty() {
@@ -821,6 +937,18 @@ pub async fn post_fault(
     let body = http_request(control, "POST", "/faults", Some(&payload)).await?;
     serde_json::from_str(&body)
         .map_err(|e| FleetSimError::Control(format!("invalid JSON from POST /faults: {e}")))
+}
+
+/// Send `POST /faults/batch` to atomically apply a recipe of faults (Unix socket, B44).
+pub async fn post_faults_batch(
+    control: &str,
+    recipe: &FaultRecipeFile,
+) -> Result<Vec<FaultAddResponse>, FleetSimError> {
+    let payload =
+        serde_json::to_string(recipe).map_err(|e| FleetSimError::Control(e.to_string()))?;
+    let body = http_request(control, "POST", "/faults/batch", Some(&payload)).await?;
+    serde_json::from_str(&body)
+        .map_err(|e| FleetSimError::Control(format!("invalid JSON from POST /faults/batch: {e}")))
 }
 
 /// Send `DELETE /faults/{id}` to remove a fault (Unix socket).

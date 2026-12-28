@@ -12,6 +12,7 @@ use crate::config::parse_server_uri;
 use crate::error::FleetSimError;
 use crate::events::{EventCategory, EventLog, EventPhase};
 use crate::logs::{LogRotationConfig, SharedLogWriter};
+use crate::proxy::UdpFaultProxy;
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
 use serde_json::json;
@@ -42,7 +43,7 @@ const PTY_COLS: u16 = 512;
 const PTY_ROWS: u16 = 24;
 
 /// Configuration for `NativeSimBackend`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NativeSimBackendConfig {
     pub online_binary: PathBuf,
     pub queue_binary: PathBuf,
@@ -53,6 +54,7 @@ pub struct NativeSimBackendConfig {
     pub tls_server_name: Option<String>,
     pub log_rotation: LogRotationConfig,
     pub event_log: EventLog,
+    pub udp_proxy: Option<Arc<UdpFaultProxy>>,
 }
 
 enum SupervisorCmd {
@@ -73,7 +75,7 @@ struct NativeSimNode {
     binary: PathBuf,
     state_dir: PathBuf,
     cert_dir: Option<PathBuf>,
-    tls_server_name: Option<String>,
+    tls_server_name: StdMutex<Option<String>>,
     log_path: PathBuf,
     resolved_server_uri: StdMutex<String>,
     shell_prefix: String,
@@ -87,6 +89,8 @@ struct NativeSimNode {
     pid: StdMutex<Option<u32>>,
     /// Owner of current simulated network-down state (B32).
     net_owner: StdMutex<Option<NetOwner>>,
+    /// Fault ID of an injected `crash_loop` kill so it does not exhaust crash retries (B39, B41).
+    injected_kill_fault_id: StdMutex<Option<String>>,
     last_ack_at: StdMutex<Option<String>>,
     starting: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -156,7 +160,7 @@ impl NativeSimBackend {
             binary,
             state_dir,
             cert_dir,
-            tls_server_name: self.cfg.tls_server_name.clone(),
+            tls_server_name: StdMutex::new(self.cfg.tls_server_name.clone()),
             log_path,
             resolved_server_uri: StdMutex::new(server_uri),
             shell_prefix: self.cfg.shell_prefix.clone(),
@@ -167,6 +171,7 @@ impl NativeSimBackend {
             cmd_tx: StdMutex::new(None),
             pid: StdMutex::new(None),
             net_owner: StdMutex::new(None),
+            injected_kill_fault_id: StdMutex::new(None),
             last_ack_at: StdMutex::new(None),
             starting: Arc::new(AtomicBool::new(true)),
             alive: Arc::new(AtomicBool::new(false)),
@@ -208,17 +213,45 @@ impl DeviceBackend for NativeSimBackend {
     }
 
     async fn start_device(&self, spec: DeviceSpec, server_uri: &str) -> Result<(), FleetSimError> {
-        let resolved_uri = resolve_server_uri_for_client(server_uri).await?;
+        let (resolved_uri, effective_tls_name) = if let Some(ref proxy) = self.cfg.udp_proxy {
+            let parsed = parse_server_uri(server_uri)?;
+            let local_port = proxy.register_endpoint(&spec.endpoint).await?;
+            // B19 preservation: when proxying coaps:// over 127.0.0.1:<local_port>,
+            // ensure FN_FLEETSIM_TLS_SERVER_NAME is set to the real server hostname.
+            let tls_name = if parsed.scheme == "coaps" {
+                self.cfg
+                    .tls_server_name
+                    .clone()
+                    .or_else(|| Some(parsed.host.clone()))
+            } else {
+                self.cfg.tls_server_name.clone()
+            };
+            (
+                format!("{}://127.0.0.1:{local_port}", parsed.scheme),
+                tls_name,
+            )
+        } else {
+            (
+                resolve_server_uri_for_client(server_uri).await?,
+                self.cfg.tls_server_name.clone(),
+            )
+        };
 
         let node = match self.get_node(&spec.endpoint).await {
             Some(existing) => {
                 if let Ok(mut u) = existing.resolved_server_uri.lock() {
                     *u = resolved_uri;
                 }
+                if let Ok(mut sni) = existing.tls_server_name.lock() {
+                    *sni = effective_tls_name;
+                }
                 existing
             }
             None => {
                 let created = self.create_node(spec.clone(), resolved_uri)?;
+                if let Ok(mut sni) = created.tls_server_name.lock() {
+                    *sni = effective_tls_name;
+                }
                 {
                     let mut map = self.nodes.write().await;
                     map.insert(spec.endpoint.clone(), Arc::clone(&created));
@@ -382,6 +415,8 @@ impl DeviceBackend for NativeSimBackend {
                 if let Ok(mut g) = node.net_owner.lock() {
                     *g = if down { Some(NetOwner::Manual) } else { None };
                 }
+                // B46: Queuing manual `net down` on a dead endpoint succeeds (applies at next start).
+                return Ok(down);
             } else if !down {
                 node.net_down.store(false, Ordering::Release);
                 if let Ok(mut g) = node.net_owner.lock() {
@@ -443,7 +478,11 @@ impl DeviceBackend for NativeSimBackend {
         Ok(())
     }
 
-    async fn kill_endpoint(&self, endpoint: &str) -> Result<bool, FleetSimError> {
+    async fn kill_endpoint(
+        &self,
+        endpoint: &str,
+        fault_id: Option<&str>,
+    ) -> Result<bool, FleetSimError> {
         let Some(node) = self.get_node(endpoint).await else {
             return Err(FleetSimError::Backend {
                 endpoint: endpoint.to_string(),
@@ -452,6 +491,9 @@ impl DeviceBackend for NativeSimBackend {
         };
         if !node.alive.load(Ordering::Acquire) {
             return Ok(false);
+        }
+        if let Ok(mut g) = node.injected_kill_fault_id.lock() {
+            *g = fault_id.map(str::to_string);
         }
         if let Ok(guard) = node.pid.lock() {
             if let Some(pid) = *guard {
@@ -730,7 +772,7 @@ async fn spawn_and_start_instance(
     if let Some(ref cert_dir) = node.cert_dir {
         cmd.env("FN_FLEETSIM_CERT_DIR", cert_dir);
     }
-    if let Some(ref tls_name) = node.tls_server_name {
+    if let Some(tls_name) = node.tls_server_name.lock().ok().and_then(|g| g.clone()) {
         cmd.env("FN_FLEETSIM_TLS_SERVER_NAME", tls_name);
     }
 
@@ -880,7 +922,8 @@ async fn spawn_and_start_instance(
         }
     }
 
-    if let Err(err) = shell.command("", BOOT_TIMEOUT, false).await {
+    if let Err(err) = run_startup_shell_cmd(node, &shell, &mut child, "", BOOT_TIMEOUT, false).await
+    {
         cleanup_failed_child(node, child).await;
         return Err(err);
     }
@@ -891,7 +934,16 @@ async fn spawn_and_start_instance(
         "{} start {} {} {}",
         node.shell_prefix, node.spec.endpoint, server_uri, rng_skip
     );
-    if let Err(err) = shell.command(&start_cmd, START_CMD_TIMEOUT, true).await {
+    if let Err(err) = run_startup_shell_cmd(
+        node,
+        &shell,
+        &mut child,
+        &start_cmd,
+        START_CMD_TIMEOUT,
+        true,
+    )
+    .await
+    {
         cleanup_failed_child(node, child).await;
         return Err(err);
     }
@@ -914,7 +966,36 @@ async fn spawn_and_start_instance(
     Ok(SpawnedInstance { child, shell })
 }
 
-async fn handle_stdout_markers(node: &NativeSimNode, line: &str) {
+/// B42: Race startup shell commands against `child.wait()` so a crash during startup
+/// is detected immediately instead of waiting for the full 15s shell timeout.
+async fn run_startup_shell_cmd(
+    node: &NativeSimNode,
+    shell: &NativeSimShell,
+    child: &mut Child,
+    cmd: &str,
+    cmd_timeout: Duration,
+    check_errors: bool,
+) -> Result<Vec<String>, FleetSimError> {
+    tokio::select! {
+        res = shell.command(cmd, cmd_timeout, check_errors) => res,
+        status = child.wait() => {
+            clear_node_process_state(node, "startup_exit");
+            let desc = match status {
+                Ok(st) => format!("{st}"),
+                Err(e) => format!("wait error: {e}"),
+            };
+            Err(FleetSimError::Backend {
+                endpoint: node.spec.endpoint.clone(),
+                message: format!("process exited ({desc}) while running startup command '{cmd}'"),
+            })
+        }
+    }
+}
+
+async fn handle_stdout_markers(node: &NativeSimNode, raw_line: &str) {
+    // B40: Strip ANSI color escapes before parsing lifecycle, telemetry, and FOTA markers.
+    let clean = strip_ansi_and_cr(raw_line);
+    let line = clean.as_str();
     let endpoint = &node.spec.endpoint;
 
     if line.contains("Registration complete") || line.contains("Registration update complete") {
@@ -1075,6 +1156,17 @@ async fn supervise_node(
                             Some(res)
                         }
                         Some(SupervisorCmd::Stop) | None => {
+                            // B43: Terminate and reap child promptly on Stop so stop_all() finishes fast.
+                            if let Ok(guard) = node.pid.lock() {
+                                if let Some(pid) = *guard {
+                                    send_signal(pid, libc::SIGTERM);
+                                }
+                            }
+                            if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                            }
+                            clear_node_process_state(&node, "fleet_stop");
                             return;
                         }
                     }
@@ -1096,6 +1188,11 @@ async fn supervise_node(
         current_child = None;
         let is_fota = node.fota_reboot_pending.swap(false, Ordering::SeqCst);
         let is_device_reboot = node.device_reboot_pending.swap(false, Ordering::SeqCst);
+        let injected_fault_id = node
+            .injected_kill_fault_id
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
 
         let clear_reason = if node.stopping.load(Ordering::Acquire) {
             "fleet_stop"
@@ -1105,6 +1202,8 @@ async fn supervise_node(
             "device_reboot"
         } else if manual_restart {
             "manual_restart"
+        } else if injected_fault_id.is_some() {
+            "injected_crash"
         } else {
             "crash"
         };
@@ -1131,6 +1230,27 @@ async fn supervise_node(
         } else if manual_restart {
             consecutive_crashes = 0;
             "manual restart"
+        } else if let Some(ref fid) = injected_fault_id {
+            // B39 & B41: Injected crash_loop kills log `injected: true` + `fault_id`
+            // and do NOT exhaust the consecutive crash-limit counter.
+            let total_crashes = node.crashes.fetch_add(1, Ordering::AcqRel) + 1;
+            let status_desc = match exit_status {
+                Some(Ok(st)) => format!("{st}"),
+                Some(Err(e)) => format!("wait error: {e}"),
+                None => "unknown".to_string(),
+            };
+            node.event_log.record(
+                Some(&node.spec.endpoint),
+                EventCategory::Crash,
+                EventPhase::Observed,
+                json!({
+                    "exit_status": status_desc,
+                    "total_crashes": total_crashes,
+                    "injected": true,
+                    "fault_id": fid,
+                }),
+            );
+            "injected crash_loop"
         } else {
             if started_at.elapsed() >= Duration::from_secs(HEALTHY_UPTIME_RESET_SECS) {
                 consecutive_crashes = 0;
@@ -1190,7 +1310,7 @@ async fn supervise_node(
             }
         };
 
-        if (is_fota || is_device_reboot || manual_restart)
+        if (is_fota || is_device_reboot || manual_restart || injected_fault_id.is_some())
             && matches!(
                 wait_backoff_or_cmd(&node.stopping, &mut cmd_rx, Duration::from_millis(100)).await,
                 BackoffWake::Stopped
