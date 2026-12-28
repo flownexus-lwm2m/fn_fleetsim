@@ -1,0 +1,20 @@
+# Rust
+/target/
+
+# Zephyr / west builds
+build*/
+twister-out*/
+
+# Runtime logs and state
+logs/
+.fn_fleetsim/
+
+# Python / docs
+.venv/
+__pycache__/
+*.pyc
+doc/build/
+
+# Nix
+result
+result-*
