@@ -1,0 +1,55 @@
+# Evaluation scenario: faulty firmware release (dynamic fw_versions selector)
+#
+# Purpose: Exercises dynamic `fw_versions` matching — no endpoints match on initial
+# boot (1.0.0); the fault activates automatically once endpoints FOTA to 2.0.0.
+
+target: local
+
+targets:
+  local:
+    server_uri: coap://127.0.0.1:5683
+
+seed: 1004
+control_addr: 127.0.0.1:9100
+udp_proxy: true
+
+log_dir: ../../logs
+state_dir: ../../state
+log_max_bytes: 10485760
+log_backup_count: 5
+compress_rotated_logs: true
+
+telemetry_interval_seconds: 15.0
+status_interval_seconds: 60.0
+
+cohorts:
+  - name: indoor
+    tags:
+      environment: indoor
+      site: lab-a
+  - name: outdoor
+    tags:
+      environment: outdoor
+      site: field-b
+
+native_sim:
+  online_count: 6
+  queue_count: 4
+  endpoint_prefix: eval
+  binary: ../../firmware/zephyr-client/build/zephyr/zephyr.exe
+  queue_binary: ../../firmware/zephyr-client/build-queue/zephyr/zephyr.exe
+  shell_prefix: sim
+  stagger_seconds: 0.2
+  queue_wakeup_seconds: 60.0
+  churn:
+    enabled: false
+
+faults:
+  - id: eval-faulty-fw-spikes
+    type: spikes
+    path: 3303/0/5700
+    delta: 15.0
+    probability: 0.5
+    selector:
+      fw_versions:
+        - "2.0.0"
