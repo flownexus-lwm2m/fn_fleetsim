@@ -1,0 +1,40 @@
+# Copyright (c) 2026 Jonas Remmert
+# SPDX-License-Identifier: Apache-2.0
+
+mainmenu "fn_fleetsim LwM2M Client"
+
+config SIM_ENDPOINT_ID
+	string "Default LwM2M endpoint name"
+	default "sim-client"
+	help
+	  Default endpoint name used when autostart is enabled or when
+	  "sim start" is invoked without an endpoint argument.
+
+config SIM_SERVER_URI
+	string "Default LwM2M server URI"
+	default "coap://127.0.0.1:5683"
+	help
+	  Initial Security object server URI (0/0/0). "sim start" can
+	  override it at runtime.
+
+config SIM_AUTOSTART
+	bool "Start the RD client at boot"
+	help
+	  Register with CONFIG_SIM_ENDPOINT_ID at boot. When disabled, start
+	  the client with "sim start <endpoint> <server_uri> [rng_skip]".
+
+config SIM_FIRMWARE_VERSION
+	string "Default LwM2M Firmware Version (3/0/3)"
+	default "1.0.0"
+	help
+	  Initial Firmware Version string reported in Device object 3/0/3
+	  when no persisted state exists in FN_FLEETSIM_STATE_DIR.
+
+config SIM_FOTA_SEND_REPORT
+	bool "Report Firmware Update state and result with LwM2M Send"
+	default y
+	help
+	  Push 5/0/3 and 5/0/5 with LwM2M Send on state/result changes.
+	  When disabled, the server receives them only via Read/Observe.
+
+source "Kconfig.zephyr"
