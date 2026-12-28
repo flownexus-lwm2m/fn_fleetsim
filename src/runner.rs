@@ -18,10 +18,11 @@ use crate::faults::FaultEngine;
 use crate::logs::create_run_log_dir;
 use crate::proxy::UdpFaultProxy;
 use serde_json::json;
+use std::collections::HashSet;
 use std::f64::consts::TAU;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
@@ -378,8 +379,25 @@ impl FleetRunner {
         let backend = Arc::clone(&self.backend);
         let udp_proxy = self.udp_proxy.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
+        // B76: Bounded concurrency + per-endpoint deduplication so a hung/slow endpoint
+        // never blocks fault delivery or TTL expiry for other endpoints.
+        let fault_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SHELL_OPS));
+        let in_flight_fw_sync: Arc<StdMutex<HashSet<String>>> =
+            Arc::new(StdMutex::new(HashSet::new()));
 
         let handle = tokio::spawn(async move {
+            struct InFlightGuard {
+                set: Arc<StdMutex<HashSet<String>>>,
+                ep: String,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut set) = self.set.lock() {
+                        set.remove(&self.ep);
+                    }
+                }
+            }
+
             loop {
                 if wait_or_stop(Duration::from_millis(100), &mut shutdown_rx).await {
                     return;
@@ -388,20 +406,81 @@ impl FleetRunner {
                 // B37: Re-evaluate dynamic fw_versions selectors after FOTA upgrades.
                 let snaps = backend.snapshots().await;
                 fault_engine.refresh_dynamic_selectors(&snaps);
+                // M2c-3 + B76: Concurrently reconcile active firmware faults onto live endpoints.
+                let desired_fw = fault_engine.desired_firmware_faults();
+                for s in &snaps {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                    if !s.alive {
+                        continue;
+                    }
+                    let ep = s.endpoint.clone();
+                    let inserted = in_flight_fw_sync
+                        .lock()
+                        .map(|mut set| set.insert(ep.clone()))
+                        .unwrap_or(false);
+                    if !inserted {
+                        continue;
+                    }
+                    let cmds = desired_fw.get(&ep).cloned().unwrap_or_default();
+                    let backend_c = Arc::clone(&backend);
+                    let sem_c = Arc::clone(&fault_sem);
+                    let in_flight_c = Arc::clone(&in_flight_fw_sync);
+                    let shutdown_c = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        let _guard = InFlightGuard {
+                            set: in_flight_c,
+                            ep: ep.clone(),
+                        };
+                        let Ok(_permit) = sem_c.acquire().await else {
+                            return;
+                        };
+                        if *shutdown_c.borrow() {
+                            return;
+                        }
+                        if let Err(err) = backend_c.sync_firmware_faults(&ep, &cmds).await {
+                            eprintln!("[fault] {ep}: firmware fault sync failed: {err}");
+                        }
+                    });
+                }
                 for (fault_id, ep) in fault_engine.due_crash_endpoints() {
                     if *shutdown_rx.borrow() {
                         return;
                     }
-                    let _ = backend.kill_endpoint(&ep, Some(&fault_id)).await;
+                    let backend_c = Arc::clone(&backend);
+                    let sem_c = Arc::clone(&fault_sem);
+                    let shutdown_c = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        let Ok(_permit) = sem_c.acquire().await else {
+                            return;
+                        };
+                        if *shutdown_c.borrow() {
+                            return;
+                        }
+                        let _ = backend_c.kill_endpoint(&ep, Some(&fault_id)).await;
+                    });
                 }
                 if let Some(ref proxy) = udp_proxy {
                     for (fault_id, ep) in fault_engine.due_port_rebind_endpoints() {
                         if *shutdown_rx.borrow() {
                             return;
                         }
-                        if let Some((old_port, new_port)) = proxy.rebind_endpoint(&ep).await {
-                            fault_engine.record_port_rebind(&fault_id, &ep, old_port, new_port);
-                        }
+                        let proxy_c = Arc::clone(proxy);
+                        let fe_c = fault_engine.clone();
+                        let sem_c = Arc::clone(&fault_sem);
+                        let shutdown_c = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let Ok(_permit) = sem_c.acquire().await else {
+                                return;
+                            };
+                            if *shutdown_c.borrow() {
+                                return;
+                            }
+                            if let Some((old_port, new_port)) = proxy_c.rebind_endpoint(&ep).await {
+                                fe_c.record_port_rebind(&fault_id, &ep, old_port, new_port);
+                            }
+                        });
                     }
                 }
             }

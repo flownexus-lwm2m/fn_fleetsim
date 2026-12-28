@@ -68,6 +68,7 @@ os.write(master_fd, b"uart:~$ ")
 buf = ""
 trigger_at = None
 mode = "{mode}"
+fault_err_injected = False
 
 while running:
     if trigger_at is not None and time.monotonic() >= trigger_at:
@@ -81,6 +82,9 @@ while running:
             sys.exit(0)
         elif mode == "crash_once":
             sys.exit(1)
+        elif mode == "fota_rollback_reboot" and boot_count == 2:
+            print("\x1b[0;33mFOTA rollback triggered from=2.0.0 to=1.0.0\x1b[0m", flush=True)
+            trigger_at = None
 
     r, _, _ = select.select([master_fd], [], [], 0.05)
     if not r:
@@ -105,6 +109,8 @@ while running:
                 trigger_at = time.monotonic() + 0.15
             elif boot_count == 2 and mode == "fota":
                 print("FOTA update applied version=2.0.0 result=1", flush=True)
+            elif boot_count == 2 and mode == "fota_rollback_reboot":
+                trigger_at = time.monotonic() + 0.35
         elif cmd.startswith("sim telemetry "):
             print("Telemetry send ack", flush=True)
         elif cmd == "sim version":
@@ -115,6 +121,30 @@ while running:
             print("Registration update complete", flush=True)
         elif cmd == "bad_cmd":
             resp += "bad_cmd: command not found\r\n"
+        elif cmd == "sim fault fota-corrupt":
+            print("\x1b[0;33mFOTA fault triggered kind=corrupt\x1b[0m", flush=True)
+        elif cmd == "sim fault fota-rollback":
+            if mode == "fota_rollback_reboot" and boot_count == 1:
+                resp += "uart:~$ "
+                try:
+                    os.write(master_fd, resp.encode("utf-8"))
+                except OSError:
+                    pass
+                print("\x1b[0;32mFOTA reboot requested old=1.0.0 new=2.0.0\x1b[0m", flush=True)
+                sys.exit(0)
+            else:
+                print("\x1b[0;33mFOTA rollback triggered from=2.0.0 to=1.0.0\x1b[0m", flush=True)
+        elif cmd.startswith("sim fault coap-error "):
+            if mode == "fault_error_once" and not fault_err_injected:
+                fault_err_injected = True
+                resp += "sim: command not found\r\n"
+            else:
+                if mode == "slow_first_endpoint" and state_dir.endswith("-01"):
+                    time.sleep(1.5)
+                code = cmd.split()[-1]
+                print(f"\x1b[0;33mCoAP fault triggered code={{code}}\x1b[0m", flush=True)
+        elif cmd == "sim fault clear":
+            resp += "faults cleared\r\n"
         resp += "uart:~$ "
         try:
             os.write(master_fd, resp.encode("utf-8"))
@@ -223,6 +253,7 @@ native_sim:
             compress: cfg.compress_rotated_logs,
         },
         event_log: event_log.clone(),
+        fault_engine: None,
         udp_proxy: None,
     }));
 
@@ -367,6 +398,7 @@ async fn native_sim_fota_reboot_auto_restarts_and_emits_structured_events() {
             compress: true,
         },
         event_log,
+        fault_engine: None,
         udp_proxy: None,
     });
 
@@ -442,6 +474,7 @@ async fn native_sim_device_reboot_and_crash_recovery() {
             compress: true,
         },
         event_log: EventLog::noop(),
+        fault_engine: None,
         udp_proxy: None,
     });
     backend_reboot
@@ -493,6 +526,7 @@ async fn native_sim_device_reboot_and_crash_recovery() {
             compress: true,
         },
         event_log: EventLog::noop(),
+        fault_engine: None,
         udp_proxy: None,
     });
     backend_crash
@@ -787,6 +821,7 @@ native_sim:
             compress: cfg.compress_rotated_logs,
         },
         event_log: event_log.clone(),
+        fault_engine: Some(fault_engine.clone()),
         udp_proxy: Some(Arc::clone(&udp_proxy)),
     }));
 
@@ -946,6 +981,7 @@ native_sim:
             compress: cfg.compress_rotated_logs,
         },
         event_log: event_log.clone(),
+        fault_engine: None,
         udp_proxy: None,
     }));
 
@@ -1062,4 +1098,557 @@ native_sim:
             && e.phase == EventPhase::Cleared
             && e.detail.get("reason").and_then(|v| v.as_str()) == Some("expired")
     }));
+}
+
+#[tokio::test]
+async fn firmware_faults_sync_clear_and_log_observed_events() {
+    let dir = tempdir().unwrap();
+    let mock_u = write_mock_native_sim(dir.path(), "mock_fw_fault.py", "normal");
+    let log_dir = dir.path().join("logs");
+    let state_dir = dir.path().join("state");
+
+    let yaml = format!(
+        r#"
+server_uri: coap://127.0.0.1:5683
+seed: 77
+control_addr: 127.0.0.1:0
+log_dir: "{}"
+state_dir: "{}"
+telemetry_interval_seconds: 60.0
+status_interval_seconds: 60.0
+native_sim:
+  online_count: 1
+  queue_count: 0
+  endpoint_prefix: fwf
+  binary: "{}"
+  queue_binary: "{}"
+  shell_prefix: sim
+  stagger_seconds: 0.0
+"#,
+        log_dir.display(),
+        state_dir.display(),
+        mock_u.display(),
+        mock_u.display(),
+    );
+
+    let cfg = FleetConfig::from_yaml_str(&yaml, None).unwrap();
+    let run_dir = FleetRunner::prepare_run_dir(&cfg).unwrap();
+    let event_log = EventLog::open(&run_dir, cfg.seed).unwrap();
+    let fault_engine = FaultEngine::new(cfg.seed, event_log.clone());
+    let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
+        online_binary: cfg.native_sim.resolved_binary(),
+        queue_binary: cfg.native_sim.resolved_queue_binary(),
+        shell_prefix: cfg.native_sim.shell_prefix.clone(),
+        run_dir: run_dir.clone(),
+        state_dir: cfg.state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
+        log_rotation: LogRotationConfig {
+            max_bytes: cfg.log_max_bytes,
+            backup_count: cfg.log_backup_count,
+            compress: cfg.compress_rotated_logs,
+        },
+        event_log: event_log.clone(),
+        fault_engine: Some(fault_engine.clone()),
+        udp_proxy: None,
+    }));
+
+    let mut runner = FleetRunner::start_with_faults(
+        cfg,
+        backend,
+        run_dir.clone(),
+        event_log,
+        fault_engine,
+        None,
+    )
+    .await
+    .expect("runner start");
+
+    let uds_target = format!("unix://{}", runner.control_socket().display());
+
+    // Add both fota_corrupt and coap_error faults.
+    post_fault(
+        &uds_target,
+        &FaultSpec {
+            id: Some("fw-corrupt".into()),
+            kind: FaultKind::FotaCorrupt,
+            selector: FaultSelector {
+                endpoints: vec!["fwf-01".into()],
+                ..Default::default()
+            },
+            delay_seconds: None,
+            duration_seconds: None,
+            allow_empty: false,
+        },
+    )
+    .await
+    .unwrap();
+    post_fault(
+        &uds_target,
+        &FaultSpec {
+            id: Some("fw-coap503".into()),
+            kind: FaultKind::CoapError { code: 503 },
+            selector: FaultSelector {
+                endpoints: vec!["fwf-01".into()],
+                ..Default::default()
+            },
+            delay_seconds: None,
+            duration_seconds: None,
+            allow_empty: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    sleep(Duration::from_millis(350)).await;
+
+    // Remove one fault -> should send `sim fault clear` and re-apply the remaining fault.
+    delete_fault(&uds_target, "fw-corrupt").await.unwrap();
+    sleep(Duration::from_millis(250)).await;
+
+    // Remove the second fault -> should send `sim fault clear`.
+    delete_fault(&uds_target, "fw-coap503").await.unwrap();
+    sleep(Duration::from_millis(250)).await;
+
+    runner.stop().await;
+
+    let cmds = fs::read_to_string(state_dir.join("fwf-01/commands.log")).unwrap();
+    assert!(cmds.contains("sim fault fota-corrupt"), "cmds:\n{cmds}");
+    assert!(cmds.contains("sim fault coap-error 503"), "cmds:\n{cmds}");
+    assert!(cmds.contains("sim fault clear"), "cmds:\n{cmds}");
+
+    let events_raw = fs::read_to_string(run_dir.join("events.jsonl")).unwrap();
+    assert!(!events_raw.contains("\\u001b"));
+    let events: Vec<GroundTruthEvent> = events_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e.category == EventCategory::Fault
+            && e.phase == EventPhase::Observed
+            && e.detail.get("action").and_then(|v| v.as_str()) == Some("fota_fault_triggered")
+            && e.detail.get("fault_id").and_then(|v| v.as_str()) == Some("fw-corrupt")
+    }));
+    assert!(events.iter().any(|e| {
+        e.category == EventCategory::Fault
+            && e.phase == EventPhase::Observed
+            && e.detail.get("action").and_then(|v| v.as_str()) == Some("coap_error_triggered")
+            && e.detail.get("fault_id").and_then(|v| v.as_str()) == Some("fw-coap503")
+    }));
+}
+
+#[tokio::test]
+async fn firmware_faults_incremental_add_skips_clear_b74() {
+    let dir = tempdir().unwrap();
+    let mock_u = write_mock_native_sim(dir.path(), "mock_b74.py", "normal");
+    let log_dir = dir.path().join("logs");
+    let state_dir = dir.path().join("state");
+
+    let yaml = format!(
+        r#"
+server_uri: coap://127.0.0.1:5683
+seed: 78
+control_addr: 127.0.0.1:0
+log_dir: "{}"
+state_dir: "{}"
+telemetry_interval_seconds: 60.0
+status_interval_seconds: 60.0
+native_sim:
+  online_count: 1
+  queue_count: 0
+  endpoint_prefix: b74
+  binary: "{}"
+  queue_binary: "{}"
+  shell_prefix: sim
+  stagger_seconds: 0.0
+"#,
+        log_dir.display(),
+        state_dir.display(),
+        mock_u.display(),
+        mock_u.display(),
+    );
+
+    let cfg = FleetConfig::from_yaml_str(&yaml, None).unwrap();
+    let run_dir = FleetRunner::prepare_run_dir(&cfg).unwrap();
+    let event_log = EventLog::open(&run_dir, cfg.seed).unwrap();
+    let fault_engine = FaultEngine::new(cfg.seed, event_log.clone());
+    let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
+        online_binary: cfg.native_sim.resolved_binary(),
+        queue_binary: cfg.native_sim.resolved_queue_binary(),
+        shell_prefix: cfg.native_sim.shell_prefix.clone(),
+        run_dir: run_dir.clone(),
+        state_dir: cfg.state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
+        log_rotation: LogRotationConfig {
+            max_bytes: cfg.log_max_bytes,
+            backup_count: cfg.log_backup_count,
+            compress: cfg.compress_rotated_logs,
+        },
+        event_log: event_log.clone(),
+        fault_engine: Some(fault_engine.clone()),
+        udp_proxy: None,
+    }));
+
+    let mut runner =
+        FleetRunner::start_with_faults(cfg, backend, run_dir, event_log, fault_engine, None)
+            .await
+            .expect("runner start");
+
+    let uds_target = format!("unix://{}", runner.control_socket().display());
+
+    // Add fota_stall first and let it sync.
+    post_fault(
+        &uds_target,
+        &FaultSpec {
+            id: Some("zz-stall".into()),
+            kind: FaultKind::FotaStall { abort_after_ms: 0 },
+            selector: FaultSelector {
+                endpoints: vec!["b74-01".into()],
+                ..Default::default()
+            },
+            delay_seconds: None,
+            duration_seconds: None,
+            allow_empty: false,
+        },
+    )
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(250)).await;
+
+    // Now add an unrelated coap_error fault (even with an earlier sorted ID "aa-coap").
+    post_fault(
+        &uds_target,
+        &FaultSpec {
+            id: Some("aa-coap".into()),
+            kind: FaultKind::CoapError { code: 503 },
+            selector: FaultSelector {
+                endpoints: vec!["b74-01".into()],
+                ..Default::default()
+            },
+            delay_seconds: None,
+            duration_seconds: None,
+            allow_empty: false,
+        },
+    )
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(250)).await;
+
+    runner.stop().await;
+
+    let cmds = fs::read_to_string(state_dir.join("b74-01/commands.log")).unwrap();
+    assert!(cmds.contains("sim fault fota-stall 0"), "cmds:\n{cmds}");
+    assert!(cmds.contains("sim fault coap-error 503"), "cmds:\n{cmds}");
+    assert!(
+        !cmds.contains("sim fault clear"),
+        "B74: adding an unrelated fault must NOT send `sim fault clear`; cmds:\n{cmds}"
+    );
+}
+
+#[tokio::test]
+async fn firmware_faults_unknown_state_after_error_forces_clear_b75() {
+    let dir = tempdir().unwrap();
+    let mock_u = write_mock_native_sim(dir.path(), "mock_b75.py", "fault_error_once");
+    let log_dir = dir.path().join("logs");
+    let state_dir = dir.path().join("state");
+
+    let yaml = format!(
+        r#"
+server_uri: coap://127.0.0.1:5683
+seed: 79
+control_addr: 127.0.0.1:0
+log_dir: "{}"
+state_dir: "{}"
+telemetry_interval_seconds: 60.0
+status_interval_seconds: 60.0
+native_sim:
+  online_count: 1
+  queue_count: 0
+  endpoint_prefix: b75
+  binary: "{}"
+  queue_binary: "{}"
+  shell_prefix: sim
+  stagger_seconds: 0.0
+"#,
+        log_dir.display(),
+        state_dir.display(),
+        mock_u.display(),
+        mock_u.display(),
+    );
+
+    let cfg = FleetConfig::from_yaml_str(&yaml, None).unwrap();
+    let run_dir = FleetRunner::prepare_run_dir(&cfg).unwrap();
+    let event_log = EventLog::open(&run_dir, cfg.seed).unwrap();
+    let fault_engine = FaultEngine::new(cfg.seed, event_log.clone());
+    let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
+        online_binary: cfg.native_sim.resolved_binary(),
+        queue_binary: cfg.native_sim.resolved_queue_binary(),
+        shell_prefix: cfg.native_sim.shell_prefix.clone(),
+        run_dir: run_dir.clone(),
+        state_dir: cfg.state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
+        log_rotation: LogRotationConfig {
+            max_bytes: cfg.log_max_bytes,
+            backup_count: cfg.log_backup_count,
+            compress: cfg.compress_rotated_logs,
+        },
+        event_log: event_log.clone(),
+        fault_engine: Some(fault_engine.clone()),
+        udp_proxy: None,
+    }));
+
+    let mut runner =
+        FleetRunner::start_with_faults(cfg, backend, run_dir, event_log, fault_engine, None)
+            .await
+            .expect("runner start");
+
+    let uds_target = format!("unix://{}", runner.control_socket().display());
+
+    // First sync attempt fails with shell error -> applied_fw_faults becomes None (unknown).
+    // Short TTL (0.15s) expires right after the failed attempt so desired becomes empty.
+    post_fault(
+        &uds_target,
+        &FaultSpec {
+            id: Some("err-coap".into()),
+            kind: FaultKind::CoapError { code: 503 },
+            selector: FaultSelector {
+                endpoints: vec!["b75-01".into()],
+                ..Default::default()
+            },
+            delay_seconds: None,
+            duration_seconds: Some(0.15),
+            allow_empty: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    sleep(Duration::from_millis(500)).await;
+    runner.stop().await;
+
+    let cmds = fs::read_to_string(state_dir.join("b75-01/commands.log")).unwrap();
+    assert!(cmds.contains("sim fault coap-error 503"), "cmds:\n{cmds}");
+    assert!(
+        cmds.contains("sim fault clear"),
+        "B75: unknown state after shell error must force `sim fault clear` even when desired is empty; cmds:\n{cmds}"
+    );
+}
+
+#[tokio::test]
+async fn firmware_faults_sync_concurrently_without_head_of_line_blocking_b76() {
+    let dir = tempdir().unwrap();
+    let mock_u = write_mock_native_sim(dir.path(), "mock_b76.py", "slow_first_endpoint");
+    let log_dir = dir.path().join("logs");
+    let state_dir = dir.path().join("state");
+
+    let yaml = format!(
+        r#"
+server_uri: coap://127.0.0.1:5683
+seed: 80
+control_addr: 127.0.0.1:0
+log_dir: "{}"
+state_dir: "{}"
+telemetry_interval_seconds: 60.0
+status_interval_seconds: 60.0
+native_sim:
+  online_count: 2
+  queue_count: 0
+  endpoint_prefix: b76
+  binary: "{}"
+  queue_binary: "{}"
+  shell_prefix: sim
+  stagger_seconds: 0.0
+"#,
+        log_dir.display(),
+        state_dir.display(),
+        mock_u.display(),
+        mock_u.display(),
+    );
+
+    let cfg = FleetConfig::from_yaml_str(&yaml, None).unwrap();
+    let run_dir = FleetRunner::prepare_run_dir(&cfg).unwrap();
+    let event_log = EventLog::open(&run_dir, cfg.seed).unwrap();
+    let fault_engine = FaultEngine::new(cfg.seed, event_log.clone());
+    let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
+        online_binary: cfg.native_sim.resolved_binary(),
+        queue_binary: cfg.native_sim.resolved_queue_binary(),
+        shell_prefix: cfg.native_sim.shell_prefix.clone(),
+        run_dir: run_dir.clone(),
+        state_dir: cfg.state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
+        log_rotation: LogRotationConfig {
+            max_bytes: cfg.log_max_bytes,
+            backup_count: cfg.log_backup_count,
+            compress: cfg.compress_rotated_logs,
+        },
+        event_log: event_log.clone(),
+        fault_engine: Some(fault_engine.clone()),
+        udp_proxy: None,
+    }));
+
+    let mut runner =
+        FleetRunner::start_with_faults(cfg, backend, run_dir, event_log, fault_engine, None)
+            .await
+            .expect("runner start");
+
+    let uds_target = format!("unix://{}", runner.control_socket().display());
+    let tcp_target = format!("http://{}", runner.control_addr());
+
+    // Trigger coap_error on both b76-01 (stalls 1.5s) and b76-02 (fast), plus a short TTL fault.
+    post_fault(
+        &uds_target,
+        &FaultSpec {
+            id: Some("coap-both".into()),
+            kind: FaultKind::CoapError { code: 503 },
+            selector: FaultSelector::default(),
+            delay_seconds: None,
+            duration_seconds: None,
+            allow_empty: false,
+        },
+    )
+    .await
+    .unwrap();
+    post_fault(
+        &uds_target,
+        &FaultSpec {
+            id: Some("short-ttl".into()),
+            kind: FaultKind::StuckValue {
+                path: "3303/0/5700".into(),
+                value: Some(42.0),
+            },
+            selector: FaultSelector {
+                endpoints: vec!["b76-02".into()],
+                ..Default::default()
+            },
+            delay_seconds: None,
+            duration_seconds: Some(0.25),
+            allow_empty: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Well before b76-01's 1.5s stall completes, b76-02 must already have received its fault
+    // AND short-ttl must have expired cleanly.
+    sleep(Duration::from_millis(550)).await;
+
+    let cmds_02 = fs::read_to_string(state_dir.join("b76-02/commands.log")).unwrap_or_default();
+    assert!(
+        cmds_02.contains("sim fault coap-error 503"),
+        "B76: b76-02 must not be blocked behind slow b76-01; cmds_02:\n{cmds_02}"
+    );
+    let active_faults = fetch_faults(&tcp_target).await.unwrap();
+    assert!(
+        !active_faults.iter().any(|f| f.id == "short-ttl"),
+        "B76: short-ttl expiry must not be delayed by slow b76-01"
+    );
+
+    runner.stop().await;
+}
+
+#[tokio::test]
+async fn fota_rollback_preserves_latched_fault_id_across_reboot_b79() {
+    let dir = tempdir().unwrap();
+    let mock_u = write_mock_native_sim(dir.path(), "mock_b79.py", "fota_rollback_reboot");
+    let log_dir = dir.path().join("logs");
+    let state_dir = dir.path().join("state");
+
+    let yaml = format!(
+        r#"
+server_uri: coap://127.0.0.1:5683
+seed: 81
+control_addr: 127.0.0.1:0
+log_dir: "{}"
+state_dir: "{}"
+telemetry_interval_seconds: 60.0
+status_interval_seconds: 60.0
+native_sim:
+  online_count: 1
+  queue_count: 0
+  endpoint_prefix: b79
+  binary: "{}"
+  queue_binary: "{}"
+  shell_prefix: sim
+  stagger_seconds: 0.0
+"#,
+        log_dir.display(),
+        state_dir.display(),
+        mock_u.display(),
+        mock_u.display(),
+    );
+
+    let cfg = FleetConfig::from_yaml_str(&yaml, None).unwrap();
+    let run_dir = FleetRunner::prepare_run_dir(&cfg).unwrap();
+    let event_log = EventLog::open(&run_dir, cfg.seed).unwrap();
+    let fault_engine = FaultEngine::new(cfg.seed, event_log.clone());
+    let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
+        online_binary: cfg.native_sim.resolved_binary(),
+        queue_binary: cfg.native_sim.resolved_queue_binary(),
+        shell_prefix: cfg.native_sim.shell_prefix.clone(),
+        run_dir: run_dir.clone(),
+        state_dir: cfg.state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
+        log_rotation: LogRotationConfig {
+            max_bytes: cfg.log_max_bytes,
+            backup_count: cfg.log_backup_count,
+            compress: cfg.compress_rotated_logs,
+        },
+        event_log: event_log.clone(),
+        fault_engine: Some(fault_engine.clone()),
+        udp_proxy: None,
+    }));
+
+    let mut runner = FleetRunner::start_with_faults(
+        cfg,
+        backend,
+        run_dir.clone(),
+        event_log,
+        fault_engine,
+        None,
+    )
+    .await
+    .expect("runner start");
+
+    let uds_target = format!("unix://{}", runner.control_socket().display());
+
+    // Short TTL (0.25s): fault is active when `FOTA reboot requested` fires on boot 1,
+    // then expires BEFORE `FOTA rollback triggered` fires on boot 2 (+0.35s after reboot).
+    post_fault(
+        &uds_target,
+        &FaultSpec {
+            id: Some("rb-latched".into()),
+            kind: FaultKind::FotaRollback,
+            selector: FaultSelector {
+                endpoints: vec!["b79-01".into()],
+                ..Default::default()
+            },
+            delay_seconds: None,
+            duration_seconds: Some(0.25),
+            allow_empty: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    sleep(Duration::from_millis(1200)).await;
+    runner.stop().await;
+
+    let events_raw = fs::read_to_string(run_dir.join("events.jsonl")).unwrap();
+    let events: Vec<GroundTruthEvent> = events_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        events.iter().any(|e| {
+            e.category == EventCategory::Fault
+                && e.phase == EventPhase::Observed
+                && e.detail.get("action").and_then(|v| v.as_str()) == Some("fota_rollback_triggered")
+                && e.detail.get("fault_id").and_then(|v| v.as_str()) == Some("rb-latched")
+        }),
+        "B79: fota_rollback_triggered must preserve latched fault_id across reboot even after TTL expiry; events:\n{events_raw}"
+    );
 }

@@ -29,6 +29,8 @@ pub const SUPPORTED_TELEMETRY_PATHS: &[&str] = &["3303/0/5700", "3304/0/5700"];
 pub const MAX_DURATION_SECONDS: f64 = 31_536_000.0;
 /// Maximum allowed UDP latency / jitter in milliseconds (300s, B51).
 pub const MAX_LATENCY_MS: u64 = 300_000;
+/// Maximum allowed `fota_stall` abort delay in milliseconds (1 hour, M2c-3).
+pub const MAX_FOTA_STALL_MS: u64 = 3_600_000;
 
 fn default_sensor_path() -> String {
     DEFAULT_SENSOR_PATH.to_string()
@@ -116,6 +118,15 @@ pub enum FaultKind {
         #[serde(default)]
         interval_seconds: Option<f64>,
     },
+    FotaStall {
+        #[serde(default)]
+        abort_after_ms: u64,
+    },
+    FotaCorrupt,
+    FotaRollback,
+    CoapError {
+        code: u16,
+    },
 }
 
 impl FaultKind {
@@ -130,6 +141,10 @@ impl FaultKind {
             FaultKind::Latency { .. } => "latency",
             FaultKind::Blackout { .. } => "blackout",
             FaultKind::SourcePortChange { .. } => "source_port_change",
+            FaultKind::FotaStall { .. } => "fota_stall",
+            FaultKind::FotaCorrupt => "fota_corrupt",
+            FaultKind::FotaRollback => "fota_rollback",
+            FaultKind::CoapError { .. } => "coap_error",
         }
     }
 
@@ -142,6 +157,19 @@ impl FaultKind {
                 | FaultKind::Blackout { .. }
                 | FaultKind::SourcePortChange { .. }
         )
+    }
+
+    /// Returns the firmware shell subcommand (without `<prefix>`) for M2c-3 firmware faults.
+    pub fn firmware_shell_cmd(&self) -> Option<String> {
+        match self {
+            FaultKind::FotaStall { abort_after_ms } => {
+                Some(format!("fault fota-stall {abort_after_ms}"))
+            }
+            FaultKind::FotaCorrupt => Some("fault fota-corrupt".to_string()),
+            FaultKind::FotaRollback => Some("fault fota-rollback".to_string()),
+            FaultKind::CoapError { code } => Some(format!("fault coap-error {code}")),
+            _ => None,
+        }
     }
 }
 
@@ -203,6 +231,10 @@ struct RawFaultSpec {
     jitter_ms: Option<u64>,
     #[serde(default)]
     direction: Option<TrafficDirection>,
+    #[serde(default)]
+    abort_after_ms: Option<u64>,
+    #[serde(default)]
+    code: Option<u16>,
     #[serde(default)]
     selector: FaultSelector,
     #[serde(default)]
@@ -435,12 +467,101 @@ impl<'de> Deserialize<'de> for FaultSpec {
                         ("delay_ms", raw.delay_ms.is_some()),
                         ("jitter_ms", raw.jitter_ms.is_some()),
                         ("direction", raw.direction.is_some()),
+                        ("abort_after_ms", raw.abort_after_ms.is_some()),
+                        ("code", raw.code.is_some()),
                     ],
                 )
                 .map_err(serde::de::Error::custom)?;
                 FaultKind::SourcePortChange {
                     interval_seconds: raw.interval_seconds,
                 }
+            }
+            "fota_stall" => {
+                reject_extra_fields(
+                    "fota_stall",
+                    &[
+                        ("path", raw.path.is_some()),
+                        ("rate_per_tick", raw.rate_per_tick.is_some()),
+                        ("max_offset", raw.max_offset.is_some()),
+                        ("value", raw.value.is_some()),
+                        ("delta", raw.delta.is_some()),
+                        ("probability", raw.probability.is_some()),
+                        ("interval_seconds", raw.interval_seconds.is_some()),
+                        ("delay_ms", raw.delay_ms.is_some()),
+                        ("jitter_ms", raw.jitter_ms.is_some()),
+                        ("direction", raw.direction.is_some()),
+                        ("code", raw.code.is_some()),
+                    ],
+                )
+                .map_err(serde::de::Error::custom)?;
+                FaultKind::FotaStall {
+                    abort_after_ms: raw.abort_after_ms.unwrap_or(0),
+                }
+            }
+            "fota_corrupt" => {
+                reject_extra_fields(
+                    "fota_corrupt",
+                    &[
+                        ("path", raw.path.is_some()),
+                        ("rate_per_tick", raw.rate_per_tick.is_some()),
+                        ("max_offset", raw.max_offset.is_some()),
+                        ("value", raw.value.is_some()),
+                        ("delta", raw.delta.is_some()),
+                        ("probability", raw.probability.is_some()),
+                        ("interval_seconds", raw.interval_seconds.is_some()),
+                        ("delay_ms", raw.delay_ms.is_some()),
+                        ("jitter_ms", raw.jitter_ms.is_some()),
+                        ("direction", raw.direction.is_some()),
+                        ("abort_after_ms", raw.abort_after_ms.is_some()),
+                        ("code", raw.code.is_some()),
+                    ],
+                )
+                .map_err(serde::de::Error::custom)?;
+                FaultKind::FotaCorrupt
+            }
+            "fota_rollback" => {
+                reject_extra_fields(
+                    "fota_rollback",
+                    &[
+                        ("path", raw.path.is_some()),
+                        ("rate_per_tick", raw.rate_per_tick.is_some()),
+                        ("max_offset", raw.max_offset.is_some()),
+                        ("value", raw.value.is_some()),
+                        ("delta", raw.delta.is_some()),
+                        ("probability", raw.probability.is_some()),
+                        ("interval_seconds", raw.interval_seconds.is_some()),
+                        ("delay_ms", raw.delay_ms.is_some()),
+                        ("jitter_ms", raw.jitter_ms.is_some()),
+                        ("direction", raw.direction.is_some()),
+                        ("abort_after_ms", raw.abort_after_ms.is_some()),
+                        ("code", raw.code.is_some()),
+                    ],
+                )
+                .map_err(serde::de::Error::custom)?;
+                FaultKind::FotaRollback
+            }
+            "coap_error" => {
+                reject_extra_fields(
+                    "coap_error",
+                    &[
+                        ("path", raw.path.is_some()),
+                        ("rate_per_tick", raw.rate_per_tick.is_some()),
+                        ("max_offset", raw.max_offset.is_some()),
+                        ("value", raw.value.is_some()),
+                        ("delta", raw.delta.is_some()),
+                        ("probability", raw.probability.is_some()),
+                        ("interval_seconds", raw.interval_seconds.is_some()),
+                        ("delay_ms", raw.delay_ms.is_some()),
+                        ("jitter_ms", raw.jitter_ms.is_some()),
+                        ("direction", raw.direction.is_some()),
+                        ("abort_after_ms", raw.abort_after_ms.is_some()),
+                    ],
+                )
+                .map_err(serde::de::Error::custom)?;
+                let code = raw
+                    .code
+                    .ok_or_else(|| serde::de::Error::missing_field("code"))?;
+                FaultKind::CoapError { code }
             }
             other => {
                 return Err(serde::de::Error::custom(format!(
@@ -588,6 +709,21 @@ impl FaultSpec {
             FaultKind::SourcePortChange { interval_seconds } => {
                 if let Some(secs) = interval_seconds {
                     validate_bounded_seconds(*secs, "source_port_change.interval_seconds", false)?;
+                }
+            }
+            FaultKind::FotaStall { abort_after_ms } => {
+                if *abort_after_ms > MAX_FOTA_STALL_MS {
+                    return Err(FleetSimError::Config(format!(
+                        "fota_stall.abort_after_ms ({abort_after_ms}) must be <= {MAX_FOTA_STALL_MS}"
+                    )));
+                }
+            }
+            FaultKind::FotaCorrupt | FaultKind::FotaRollback => {}
+            FaultKind::CoapError { code } => {
+                if !matches!(code, 500 | 501 | 503) {
+                    return Err(FleetSimError::Config(format!(
+                        "coap_error.code ({code}) must be 500, 501, or 503"
+                    )));
                 }
             }
         }
@@ -1092,7 +1228,11 @@ impl FaultEngine {
                 | FaultKind::PacketLoss { .. }
                 | FaultKind::Latency { .. }
                 | FaultKind::Blackout { .. }
-                | FaultKind::SourcePortChange { .. } => {}
+                | FaultKind::SourcePortChange { .. }
+                | FaultKind::FotaStall { .. }
+                | FaultKind::FotaCorrupt
+                | FaultKind::FotaRollback
+                | FaultKind::CoapError { .. } => {}
             }
         }
 
@@ -1339,6 +1479,45 @@ impl FaultEngine {
         }
         due
     }
+
+    /// Return the desired ordered list of firmware shell fault commands per endpoint (M2c-3).
+    pub fn desired_firmware_faults(&self) -> BTreeMap<String, Vec<String>> {
+        self.tick_lifecycle();
+        let Ok(guard) = self.inner.lock() else {
+            return BTreeMap::new();
+        };
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for entry in guard.entries.values() {
+            if !entry.active {
+                continue;
+            }
+            if let Some(cmd) = entry.spec.kind.firmware_shell_cmd() {
+                for ep in &entry.matched_endpoints {
+                    out.entry(ep.clone()).or_default().push(cmd.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Look up the active fault ID matching `(endpoint, kind_name)` for `events.jsonl` attribution.
+    /// B78: Iterates in reverse sorted fault-ID order so attribution matches last-applied
+    /// firmware fault precedence when multiple faults of the same kind overlap.
+    pub fn active_fault_id(&self, endpoint: &str, kind_name: &str) -> Option<String> {
+        let Ok(guard) = self.inner.lock() else {
+            return None;
+        };
+        guard.entries.values().rev().find_map(|entry| {
+            if entry.active
+                && entry.spec.kind.kind_name() == kind_name
+                && entry.matched_endpoints.contains(endpoint)
+            {
+                Some(entry.id.clone())
+            } else {
+                None
+            }
+        })
+    }
 }
 
 fn emit_fault_cleared(event_log: &EventLog, entry: &FaultEntry, reason: &str) {
@@ -1512,6 +1691,36 @@ mod tests {
             allow_empty: true,
         };
         assert!(bad_path.validate().is_err());
+
+        // M2c-3: coap_error invalid code & fota_stall abort_after_ms cap.
+        let bad_coap = FaultSpec {
+            id: None,
+            kind: FaultKind::CoapError { code: 502 },
+            selector: FaultSelector::default(),
+            delay_seconds: None,
+            duration_seconds: None,
+            allow_empty: true,
+        };
+        assert!(bad_coap.validate().is_err());
+
+        let bad_stall = FaultSpec {
+            id: None,
+            kind: FaultKind::FotaStall {
+                abort_after_ms: 4_000_000,
+            },
+            selector: FaultSelector::default(),
+            delay_seconds: None,
+            duration_seconds: None,
+            allow_empty: true,
+        };
+        assert!(bad_stall.validate().is_err());
+
+        let ok_coap: FaultSpec = serde_yaml::from_str("type: coap_error\ncode: 501\n").unwrap();
+        ok_coap.validate().unwrap();
+        assert_eq!(
+            ok_coap.kind.firmware_shell_cmd().as_deref(),
+            Some("fault coap-error 501")
+        );
     }
 
     #[test]
@@ -1778,5 +1987,60 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fault-recipe.yaml");
         let recipe = FaultRecipeFile::load(&path).expect("example fault recipe must be valid");
         assert_eq!(recipe.faults.len(), 9);
+    }
+
+    #[test]
+    fn overlapping_coap_error_uses_last_id_precedence_for_commands_and_attribution() {
+        let snaps = sample_snapshots();
+        let engine = FaultEngine::new(42, EventLog::noop());
+
+        engine
+            .add_fault(
+                FaultSpec {
+                    id: Some("aa".into()),
+                    kind: FaultKind::CoapError { code: 500 },
+                    selector: FaultSelector {
+                        endpoints: vec!["sim-01".into()],
+                        ..Default::default()
+                    },
+                    delay_seconds: None,
+                    duration_seconds: None,
+                    allow_empty: false,
+                },
+                &snaps,
+            )
+            .unwrap();
+        engine
+            .add_fault(
+                FaultSpec {
+                    id: Some("bb".into()),
+                    kind: FaultKind::CoapError { code: 503 },
+                    selector: FaultSelector {
+                        endpoints: vec!["sim-01".into()],
+                        ..Default::default()
+                    },
+                    delay_seconds: None,
+                    duration_seconds: None,
+                    allow_empty: false,
+                },
+                &snaps,
+            )
+            .unwrap();
+
+        let desired = engine.desired_firmware_faults();
+        assert_eq!(
+            desired.get("sim-01").map(Vec::as_slice),
+            Some(
+                &[
+                    "fault coap-error 500".to_string(),
+                    "fault coap-error 503".to_string(),
+                ][..]
+            )
+        );
+        // B78: `active_fault_id` must attribute to `"bb"` (last-applied), matching 503 on device.
+        assert_eq!(
+            engine.active_fault_id("sim-01", "coap_error"),
+            Some("bb".to_string())
+        );
     }
 }

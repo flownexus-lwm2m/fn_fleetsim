@@ -11,6 +11,7 @@ use crate::backend::{
 use crate::config::parse_server_uri;
 use crate::error::FleetSimError;
 use crate::events::{EventCategory, EventLog, EventPhase};
+use crate::faults::FaultEngine;
 use crate::logs::{LogRotationConfig, SharedLogWriter};
 use crate::proxy::UdpFaultProxy;
 use async_trait::async_trait;
@@ -54,6 +55,7 @@ pub struct NativeSimBackendConfig {
     pub tls_server_name: Option<String>,
     pub log_rotation: LogRotationConfig,
     pub event_log: EventLog,
+    pub fault_engine: Option<FaultEngine>,
     pub udp_proxy: Option<Arc<UdpFaultProxy>>,
 }
 
@@ -82,8 +84,13 @@ struct NativeSimNode {
     process_log: SharedLogWriter,
     shell_log: SharedLogWriter,
     event_log: EventLog,
+    fault_engine: Option<FaultEngine>,
     /// Serializes shell commands and process restarts for this endpoint.
     shell_lock: Mutex<Option<Arc<NativeSimShell>>>,
+    /// Last applied M2c-3 firmware fault shell commands on the live process (`None` = unknown, B75).
+    applied_fw_faults: StdMutex<Option<Vec<String>>>,
+    /// Latched `fota_rollback` fault ID captured at `FOTA reboot requested` and preserved across reboot (B79).
+    pending_rollback_fault_id: StdMutex<Option<String>>,
     /// Command channel to this endpoint's single supervisor task (B20).
     cmd_tx: StdMutex<Option<mpsc::UnboundedSender<SupervisorCmd>>>,
     pid: StdMutex<Option<u32>>,
@@ -167,7 +174,10 @@ impl NativeSimBackend {
             process_log,
             shell_log,
             event_log: self.cfg.event_log.clone(),
+            fault_engine: self.cfg.fault_engine.clone(),
             shell_lock: Mutex::new(None),
+            applied_fw_faults: StdMutex::new(Some(Vec::new())),
+            pending_rollback_fault_id: StdMutex::new(None),
             cmd_tx: StdMutex::new(None),
             pid: StdMutex::new(None),
             net_owner: StdMutex::new(None),
@@ -549,6 +559,86 @@ impl DeviceBackend for NativeSimBackend {
         }
     }
 
+    async fn sync_firmware_faults(
+        &self,
+        endpoint: &str,
+        desired_cmds: &[String],
+    ) -> Result<(), FleetSimError> {
+        let Some(node) = self.get_node(endpoint).await else {
+            return Ok(());
+        };
+        if !node.alive.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let already_matches = node
+            .applied_fw_faults
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_deref() == Some(desired_cmds));
+        if already_matches {
+            return Ok(());
+        }
+
+        let guard = node.shell_lock.lock().await;
+        if !node.alive.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(shell) = guard.as_ref() else {
+            return Ok(());
+        };
+
+        // B75: Snapshot previous state and immediately mark unknown (`None`) before sending any
+        // shell command so any error/timeout leaves state unknown and forces a clear+reapply.
+        let prev_opt = {
+            let mut g = node
+                .applied_fw_faults
+                .lock()
+                .map_err(|_| FleetSimError::Backend {
+                    endpoint: endpoint.to_string(),
+                    message: "applied_fw_faults lock poisoned".into(),
+                })?;
+            if g.as_deref() == Some(desired_cmds) {
+                return Ok(());
+            }
+            g.take()
+        };
+
+        // B74: If previous state is known and `desired_cmds` is a superset of `prev` (no fault
+        // removed or modified), send only the newly added commands (plus any later same-slot
+        // command to preserve last-ID precedence) — NEVER `fault clear`.
+        let is_superset = prev_opt
+            .as_ref()
+            .is_some_and(|prev| prev.iter().all(|p| desired_cmds.contains(p)));
+
+        if let (true, Some(prev)) = (is_superset, prev_opt.as_ref()) {
+            let mut touched_slots: Vec<&str> = Vec::new();
+            for subcmd in desired_cmds {
+                let slot = firmware_fault_slot(subcmd);
+                let is_new = !prev.contains(subcmd);
+                if is_new || touched_slots.contains(&slot) {
+                    let full_cmd = format!("{} {subcmd}", node.shell_prefix);
+                    shell.command(&full_cmd, CMD_TIMEOUT, true).await?;
+                    if is_new && !touched_slots.contains(&slot) {
+                        touched_slots.push(slot);
+                    }
+                }
+            }
+        } else {
+            // B75: Unknown state (`None`) or a removal/modification -> always clear first.
+            let clear_cmd = format!("{} fault clear", node.shell_prefix);
+            shell.command(&clear_cmd, CMD_TIMEOUT, true).await?;
+            for subcmd in desired_cmds {
+                let full_cmd = format!("{} {subcmd}", node.shell_prefix);
+                shell.command(&full_cmd, CMD_TIMEOUT, true).await?;
+            }
+        }
+
+        if let Ok(mut g) = node.applied_fw_faults.lock() {
+            *g = Some(desired_cmds.to_vec());
+        }
+        Ok(())
+    }
+
     async fn snapshots(&self) -> Vec<EndpointSnapshot> {
         let order = self.order.read().await;
         let nodes = self.nodes.read().await;
@@ -630,6 +720,16 @@ impl DeviceBackend for NativeSimBackend {
         }
 
         Ok(())
+    }
+}
+
+fn firmware_fault_slot(subcmd: &str) -> &str {
+    if subcmd.starts_with("fault coap-error") {
+        "coap"
+    } else if subcmd.starts_with("fault fota-") {
+        "fota"
+    } else {
+        subcmd
     }
 }
 
@@ -802,6 +902,9 @@ async fn spawn_and_start_instance(
     node.net_down.store(false, Ordering::Release);
     node.fota_reboot_pending.store(false, Ordering::Release);
     node.device_reboot_pending.store(false, Ordering::Release);
+    if let Ok(mut g) = node.applied_fw_faults.lock() {
+        *g = Some(Vec::new());
+    }
 
     let stdout = match child.stdout.take() {
         Some(s) => s,
@@ -1058,8 +1161,84 @@ async fn handle_stdout_markers(node: &NativeSimNode, raw_line: &str) {
         );
     }
 
+    // M2c-3: Firmware fault observed markers (`fota-stall`, `fota-corrupt`, `fota-rollback`, `coap-error`).
+    if let Some(idx) = line.find("FOTA fault triggered") {
+        let kv = parse_kv_pairs(&line[idx + "FOTA fault triggered".len()..]);
+        let kind_str = kv.get("kind").map(String::as_str).unwrap_or("");
+        let kind_name = match kind_str {
+            "stall" => "fota_stall",
+            "corrupt" => "fota_corrupt",
+            other => other,
+        };
+        let fault_id = node
+            .fault_engine
+            .as_ref()
+            .and_then(|fe| fe.active_fault_id(endpoint, kind_name));
+        node.event_log.record(
+            Some(endpoint),
+            EventCategory::Fault,
+            EventPhase::Observed,
+            json!({
+                "fault_id": fault_id,
+                "action": "fota_fault_triggered",
+                "kind": kind_str,
+            }),
+        );
+    } else if let Some(idx) = line.find("FOTA rollback triggered") {
+        let kv = parse_kv_pairs(&line[idx + "FOTA rollback triggered".len()..]);
+        // B79: Prefer fault_id latched at `FOTA reboot requested` so attribution survives TTL expiry
+        // or fw_versions selector changes across the reboot.
+        let latched_id = node
+            .pending_rollback_fault_id
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let fault_id = latched_id.or_else(|| {
+            node.fault_engine
+                .as_ref()
+                .and_then(|fe| fe.active_fault_id(endpoint, "fota_rollback"))
+        });
+        node.event_log.record(
+            Some(endpoint),
+            EventCategory::Fault,
+            EventPhase::Observed,
+            json!({
+                "fault_id": fault_id,
+                "action": "fota_rollback_triggered",
+                "from": kv.get("from"),
+                "to": kv.get("to"),
+            }),
+        );
+    } else if let Some(idx) = line.find("CoAP fault triggered") {
+        let kv = parse_kv_pairs(&line[idx + "CoAP fault triggered".len()..]);
+        let fault_id = node
+            .fault_engine
+            .as_ref()
+            .and_then(|fe| fe.active_fault_id(endpoint, "coap_error"));
+        node.event_log.record(
+            Some(endpoint),
+            EventCategory::Fault,
+            EventPhase::Observed,
+            json!({
+                "fault_id": fault_id,
+                "action": "coap_error_triggered",
+                "code": kv.get("code"),
+            }),
+        );
+    }
+
     if let Some(idx) = line.find("FOTA reboot requested") {
         node.fota_reboot_pending.store(true, Ordering::SeqCst);
+        // B79: Latch active `fota_rollback` fault_id before the reboot starts.
+        if let Some(fid) = node
+            .fault_engine
+            .as_ref()
+            .and_then(|fe| fe.active_fault_id(endpoint, "fota_rollback"))
+        {
+            if let Ok(mut g) = node.pending_rollback_fault_id.lock() {
+                *g = Some(fid);
+            }
+        }
         let kv = parse_kv_pairs(&line[idx + "FOTA reboot requested".len()..]);
         node.event_log.record(
             Some(endpoint),

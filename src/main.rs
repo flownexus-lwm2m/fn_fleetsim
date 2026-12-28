@@ -329,6 +329,32 @@ enum FaultAddKind {
         #[command(flatten)]
         common: FaultCommonArgs,
     },
+    /// Stall (and optionally abort) FOTA downloads in the Zephyr client firmware (M2c-3).
+    FotaStall {
+        /// Abort with RESULT_CONNECTION_LOST (4) after this many ms (0 = stall indefinitely, max 3600000).
+        #[arg(long, default_value_t = 0)]
+        abort_after_ms: u64,
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Fail post-download FOTA integrity check with RESULT_INTEGRITY_FAILED (5) (M2c-3).
+    FotaCorrupt {
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Trigger a real 2-reboot boot-then-rollback FOTA sequence reporting RESULT_UPDATE_FAILED (8) (M2c-3).
+    FotaRollback {
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
+    /// Reject server-initiated LwM2M Write/Execute callbacks with a CoAP 5.xx error (500, 501, or 503) (M2c-3).
+    CoapError {
+        /// CoAP error code (`500`, `501`, or `503`).
+        #[arg(long)]
+        code: u16,
+        #[command(flatten)]
+        common: FaultCommonArgs,
+    },
 }
 
 #[tokio::main]
@@ -412,6 +438,7 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
                     compress: cfg.compress_rotated_logs,
                 },
                 event_log: event_log.clone(),
+                fault_engine: Some(fault_engine.clone()),
                 udp_proxy: udp_proxy.clone(),
             }));
 
@@ -753,6 +780,13 @@ async fn run_fault_command(action: FaultCommand) -> Result<(), FleetSimError> {
                     };
                     (FaultKind::SourcePortChange { interval_seconds }, common)
                 }
+                FaultAddKind::FotaStall {
+                    abort_after_ms,
+                    common,
+                } => (FaultKind::FotaStall { abort_after_ms }, common),
+                FaultAddKind::FotaCorrupt { common } => (FaultKind::FotaCorrupt, common),
+                FaultAddKind::FotaRollback { common } => (FaultKind::FotaRollback, common),
+                FaultAddKind::CoapError { code, common } => (FaultKind::CoapError { code }, common),
             };
 
             let selector = build_selector(&common)?;

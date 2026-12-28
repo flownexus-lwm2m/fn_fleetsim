@@ -173,6 +173,15 @@ pub trait DeviceBackend: Send + Sync {
     /// Read up to the last `lines` log lines for an endpoint.
     async fn read_logs(&self, endpoint: &str, lines: usize) -> Result<Vec<String>, FleetSimError>;
 
+    /// Synchronize active M2c-3 firmware faults on an endpoint (`sim fault ...` / `sim fault clear`).
+    async fn sync_firmware_faults(
+        &self,
+        _endpoint: &str,
+        _desired_cmds: &[String],
+    ) -> Result<(), FleetSimError> {
+        Ok(())
+    }
+
     /// Return current status snapshots for all endpoints managed by this backend.
     async fn snapshots(&self) -> Vec<EndpointSnapshot>;
 
