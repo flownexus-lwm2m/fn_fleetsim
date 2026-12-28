@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+
+component
+size medium
+
+block op row=0 ref=configuration : Operator | CLI / YAML
+
+node sim row=1 : fn_fleetsim {
+  component cli col=0 row=0 ref=configuration : CLI | run / status
+  component api col=1 row=0 ref=configuration : Control API | status / metrics
+  component core col=0 row=1 ref=architecture : Fleet Runner | Telemetry & churn
+  component logs col=1 row=1 ref=configuration : Log Writer | Rotate + gzip
+  component native col=0 row=2 highlight ref=architecture : NativeSim | DeviceBackend
+  component light col=1 row=2 ref=architecture : Lightweight | DeviceBackend (M3)
+}
+
+block srv row=2 : LwM2M Server | CoAP / HTTP
+
+uses op -> cli : CLI
+uses op -> api : HTTP
+uses cli -> core
+uses api -> core
+uses core -> native : shell
+uses core -> light : async
+uses native.e -> logs.s : logs
+link native -> srv : CoAP
+link light -> srv : CoAP

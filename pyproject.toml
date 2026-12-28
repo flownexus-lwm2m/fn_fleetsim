@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[project]
+name = "fn-fleetsim-docs"
+version = "0.1.0"
+description = "Documentation for fn_fleetsim, a standalone LwM2M fleet simulator"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "mgram>=0.3.0",
+    "sphinx>=9.1.0",
+    "sphinx-book-theme>=1.1.4",
+    "sphinx-copybutton>=0.5.2",
+]
+
+[dependency-groups]
+dev = [
+    "sphinx-autobuild>=2025.8.25",
+]
+
+[tool.uv]
+package = false

@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+
+sequence
+size tall
+
+participant srv : LwM2M Server | & Firmware Host
+participant dev : Zephyr Client | native_sim
+store state : State Dir | fota_slot / state
+participant sup : NativeSimBackend
+
+divider : Download
+send srv -> dev : Write 5/0/1 (URI)
+send dev -> srv : Notify 5/0/3 = 1
+call dev -> srv : HTTP/CoAP GET image
+reply srv -> dev : firmware chunks
+send dev -> state : write fota_slot.bin
+send dev -> srv : Notify 5/0/3 = 2
+
+divider : Simulated Reboot
+send srv -> dev : Exec 5/0/2 (Update)
+send dev -> state : write fota_state.txt
+send dev -> sup : "FOTA reboot requested"
+note over=dev : exit process
+send sup -> dev : restart (same State Dir)
+
+divider : Verification
+call dev -> state : read fota_state.txt
+reply state -> dev : fw_version, result = 1
+send dev -> srv : Register (3/0/3 updated)
+send dev -> srv : Notify 5/0/5 = 1
