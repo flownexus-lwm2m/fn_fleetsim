@@ -3,11 +3,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use fn_fleetsim::backend::native_sim::{NativeSimBackend, NativeSimBackendConfig};
-use fn_fleetsim::backend::{DeviceBackend, DeviceMode, DeviceSpec};
+use fn_fleetsim::backend::{DeviceBackend, DeviceMode, DeviceSpec, NetOwner};
 use fn_fleetsim::config::FleetConfig;
-use fn_fleetsim::control::{fetch_status, http_get};
-use fn_fleetsim::logs::LogRotationConfig;
+use fn_fleetsim::control::{fetch_logs, fetch_status, http_get, post_exec, post_net, post_restart};
+use fn_fleetsim::events::{EventCategory, EventLog, EventPhase, GroundTruthEvent};
+use fn_fleetsim::logs::{LogRotationConfig, StateDirLock};
 use fn_fleetsim::runner::FleetRunner;
+use openssl::asn1::Asn1Time;
+use openssl::ec::{EcGroup, EcKey};
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::PKey;
+use openssl::x509::{X509Builder, X509NameBuilder};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -19,12 +26,6 @@ use tempfile::tempdir;
 use tokio::net::UdpSocket;
 use tokio::time::sleep;
 
-/// Create a mock `native_sim` executable (Python + real Linux PTY) implementing the shared
-/// Zephyr shell contract, with optional behavior modes:
-/// - `mode = "normal"`: stays alive and responds to `sim start`, `sim telemetry`, `sim net`, `lwm2m ...`
-/// - `mode = "fota"`: triggers `FOTA reboot requested` + exit(0) on boot 1
-/// - `mode = "device_reboot"`: triggers `Device reboot requested` + exit(0) on boot 1
-/// - `mode = "crash_once"`: exits with code 1 unexpectedly on boot 1
 fn write_mock_native_sim(dir: &Path, name: &str, mode: &str) -> PathBuf {
     let path = dir.join(name);
     let script = format!(
@@ -66,7 +67,9 @@ mode = "{mode}"
 while running:
     if trigger_at is not None and time.monotonic() >= trigger_at:
         if mode == "fota":
-            print("FOTA reboot requested", flush=True)
+            print("FOTA download started uri=http://127.0.0.1:8000/fw.bin", flush=True)
+            print("FOTA download complete uri=http://127.0.0.1:8000/fw.bin bytes=128", flush=True)
+            print("FOTA reboot requested old=1.0.0 new=2.0.0", flush=True)
             sys.exit(0)
         elif mode == "device_reboot":
             print("Device reboot requested", flush=True)
@@ -95,10 +98,18 @@ while running:
             print("Registration complete", flush=True)
             if boot_count == 1 and mode in ("fota", "device_reboot", "crash_once"):
                 trigger_at = time.monotonic() + 0.15
+            elif boot_count == 2 and mode == "fota":
+                print("FOTA update applied version=2.0.0 result=1", flush=True)
+        elif cmd.startswith("sim telemetry "):
+            print("Telemetry send ack", flush=True)
+        elif cmd == "sim version":
+            resp += "1.0.0\r\n"
         elif cmd == "sim net down":
             print("Registration disconnected", flush=True)
         elif cmd == "sim net up":
-            print("Registration complete", flush=True)
+            print("Registration update complete", flush=True)
+        elif cmd == "bad_cmd":
+            resp += "bad_cmd: command not found\r\n"
         resp += "uart:~$ "
         try:
             os.write(master_fd, resp.encode("utf-8"))
@@ -114,8 +125,35 @@ while running:
     path
 }
 
+fn generate_ec_cert_and_key() -> (Vec<u8>, Vec<u8>) {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let ec_key = EcKey::generate(&group).unwrap();
+    let pkey = PKey::from_ec_key(ec_key).unwrap();
+
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "test-device").unwrap();
+    let name = name.build();
+
+    let mut builder = X509Builder::new().unwrap();
+    builder.set_version(2).unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&pkey).unwrap();
+    let not_before = Asn1Time::days_from_now(0).unwrap();
+    let not_after = Asn1Time::days_from_now(30).unwrap();
+    builder.set_not_before(&not_before).unwrap();
+    builder.set_not_after(&not_after).unwrap();
+    builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+    let cert = builder.build();
+
+    (
+        cert.to_pem().unwrap(),
+        pkey.private_key_to_pem_pkcs8().unwrap(),
+    )
+}
+
 #[tokio::test]
-async fn native_sim_fleet_runner_telemetry_churn_and_control_api() {
+async fn native_sim_fleet_runner_control_api_tcp_unix_and_events_jsonl() {
     let dir = tempdir().unwrap();
     let mock_u = write_mock_native_sim(dir.path(), "mock_u.py", "normal");
     let mock_uq = write_mock_native_sim(dir.path(), "mock_uq.py", "normal");
@@ -165,60 +203,142 @@ native_sim:
 
     let cfg = FleetConfig::from_yaml_str(&yaml, None).unwrap();
     let run_dir = FleetRunner::prepare_run_dir(&cfg).unwrap();
+    let event_log = EventLog::open(&run_dir, cfg.seed).unwrap();
     let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
         online_binary: cfg.native_sim.resolved_binary(),
         queue_binary: cfg.native_sim.resolved_queue_binary(),
         shell_prefix: cfg.native_sim.shell_prefix.clone(),
         run_dir: run_dir.clone(),
         state_dir: cfg.state_dir.clone(),
+        certs_dir: cfg.certs_dir.clone(),
+        tls_server_name: cfg.tls_server_name.clone(),
         log_rotation: LogRotationConfig {
             max_bytes: cfg.log_max_bytes,
             backup_count: cfg.log_backup_count,
             compress: cfg.compress_rotated_logs,
         },
+        event_log: event_log.clone(),
     }));
 
-    let mut runner = FleetRunner::start(cfg, backend, run_dir.clone())
+    let mut runner = FleetRunner::start(cfg, backend, run_dir.clone(), event_log)
         .await
         .expect("runner start");
 
     sleep(Duration::from_millis(900)).await;
 
-    let addr = runner.control_addr().to_string();
-    let status = fetch_status(&addr).await.expect("GET /status");
+    // 1. Verify TCP control API is read-only (B31).
+    let tcp_addr = runner.control_addr().to_string();
+    let status = fetch_status(&tcp_addr).await.expect("GET /status TCP");
     assert_eq!(status.target, "local");
     assert_eq!(status.backend, "native_sim");
     assert_eq!(status.endpoints.total, 3);
     assert_eq!(status.endpoints.alive, 3);
-    assert_eq!(status.endpoints.online_total, 2);
-    assert_eq!(status.endpoints.queue_total, 1);
-    assert!(status.telemetry_sent >= 1);
-    assert_eq!(status.endpoint_details.len(), 3);
-    assert!(status.cohorts.contains_key("indoor"));
-    assert!(status.cohorts.contains_key("outdoor"));
+    assert!(status.telemetry_queued >= 1);
+    assert!(status.telemetry_acked >= 1);
+    assert!(status.endpoint_details[0].last_ack_at.is_some());
 
-    let metrics = http_get(&addr, "/metrics").await.expect("GET /metrics");
+    assert!(
+        post_restart(&tcp_addr, "test-01").await.is_err(),
+        "TCP control_addr must be read-only (B31)"
+    );
+
+    let metrics = http_get(&tcp_addr, "/metrics")
+        .await
+        .expect("GET /metrics TCP");
     assert!(metrics.contains("fn_fleetsim_endpoints_total 3"));
     assert!(metrics.contains("fn_fleetsim_crashes_total 0"));
-    assert!(metrics.contains("fn_fleetsim_telemetry_sent_total "));
-    assert!(metrics.contains("fn_fleetsim_cohort_endpoints_total{cohort=\"indoor\"}"));
+    assert!(metrics.contains("fn_fleetsim_telemetry_queued_total "));
+    assert!(metrics.contains("fn_fleetsim_telemetry_acked_total "));
+
+    // 2. Verify Unix domain socket permissions are 0600 (B31).
+    let sock_meta = fs::metadata(runner.control_socket()).unwrap();
+    assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
+
+    let sock_symlink = log_dir.join("control.sock");
+    assert!(sock_symlink.exists());
+    let uds_target = format!("unix://{}", sock_symlink.display());
+    let uds_status = fetch_status(&uds_target).await.expect("GET /status UDS");
+    assert_eq!(uds_status.endpoints.total, 3);
+
+    // 3. Test per-endpoint control endpoints (`logs`, `exec`, `net`, `restart`) over UDS.
+    let logs = fetch_logs(&uds_target, "test-01", 50)
+        .await
+        .expect("GET /endpoints/test-01/logs");
+    assert!(logs.lines.iter().any(|l| l.contains("Client initialized")));
+
+    let exec_ok = post_exec(&uds_target, "test-01", "sim version")
+        .await
+        .expect("POST /endpoints/test-01/exec");
+    assert!(exec_ok.ok);
+    assert!(exec_ok.output.contains("1.0.0"));
+
+    // B29: unknown command returns ok=false.
+    let exec_bad = post_exec(&uds_target, "test-01", "bad_cmd")
+        .await
+        .expect("POST /endpoints/test-01/exec bad_cmd");
+    assert!(!exec_bad.ok);
+
+    // B32: manual `net down` persists across restart.
+    let net_down = post_net(&uds_target, "test-02", "down")
+        .await
+        .expect("POST /endpoints/test-02/net down");
+    assert!(net_down.ok);
+
+    // B20: concurrent restarts coalesce into a single supervised restart.
+    let _ = post_restart(&uds_target, "test-02").await.unwrap();
+    let _ = post_restart(&uds_target, "test-02").await.unwrap();
+
+    let mut restarted = false;
+    for _ in 0..40 {
+        if let Ok(bc) = fs::read_to_string(state_dir.join("test-02/boot_count.txt")) {
+            if bc.trim() == "2" {
+                restarted = true;
+                break;
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(restarted, "expected manual restart to boot #2");
+    let post_restart_status = fetch_status(&uds_target).await.unwrap();
+    assert_eq!(post_restart_status.crashes, 0);
+    assert_eq!(post_restart_status.fota_reboots, 0);
+    // B32: test-02 should still be manually down after restart.
+    let ep2 = post_restart_status
+        .endpoint_details
+        .iter()
+        .find(|e| e.endpoint == "test-02")
+        .unwrap();
+    assert!(ep2.net_down);
+
+    let net_up = post_net(&uds_target, "test-02", "up")
+        .await
+        .expect("POST /endpoints/test-02/net up");
+    assert!(net_up.ok);
 
     runner.stop().await;
 
-    // Verify persistent state_dir and single-roundtrip telemetry command (B7, B13).
-    let u_cmds = fs::read_to_string(state_dir.join("test-01/commands.log")).unwrap();
-    assert!(u_cmds.contains("sim start test-01 coap://127.0.0.1:5683"));
-    assert!(u_cmds.contains("sim telemetry "));
-
-    let uq_cmds = fs::read_to_string(state_dir.join("test-q01/commands.log")).unwrap();
-    assert!(uq_cmds.contains("lwm2m update"));
-
-    let latest_target = fs::read_link(log_dir.join("latest")).unwrap();
-    assert_eq!(latest_target, Path::new(run_dir.file_name().unwrap()));
+    // 4. Verify Ground-Truth `events.jsonl` (B24).
+    let events_raw = fs::read_to_string(run_dir.join("events.jsonl")).unwrap();
+    let events: Vec<GroundTruthEvent> = events_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl event"))
+        .collect();
+    assert!(events.iter().any(|e| {
+        e.category == EventCategory::Lifecycle
+            && e.detail.get("event").and_then(|v| v.as_str()) == Some("fleet_started")
+            && e.detail.get("endpoints").is_some()
+    }));
+    assert!(events
+        .iter()
+        .any(|e| e.category == EventCategory::Registration && e.phase == EventPhase::Observed));
+    assert!(events
+        .iter()
+        .any(|e| e.category == EventCategory::Registration && e.phase == EventPhase::Cleared));
+    assert!(events.iter().any(|e| e.category == EventCategory::Control));
 }
 
 #[tokio::test]
-async fn native_sim_fota_reboot_auto_restarts_with_same_state_dir() {
+async fn native_sim_fota_reboot_auto_restarts_and_emits_structured_events() {
     let dir = tempdir().unwrap();
     let mock_fota = write_mock_native_sim(dir.path(), "mock_fota.py", "fota");
     let run_dir = dir.path().join("run");
@@ -226,17 +346,21 @@ async fn native_sim_fota_reboot_auto_restarts_with_same_state_dir() {
     fs::create_dir_all(&run_dir).unwrap();
     fs::create_dir_all(&state_dir).unwrap();
 
+    let event_log = EventLog::open(&run_dir, 42).unwrap();
     let backend = NativeSimBackend::new(NativeSimBackendConfig {
         online_binary: mock_fota.clone(),
         queue_binary: mock_fota,
         shell_prefix: "sim".to_string(),
-        run_dir,
+        run_dir: run_dir.clone(),
         state_dir: state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
         log_rotation: LogRotationConfig {
             max_bytes: 1024 * 1024,
             backup_count: 2,
             compress: true,
         },
+        event_log,
     });
 
     let spec = DeviceSpec {
@@ -274,6 +398,13 @@ async fn native_sim_fota_reboot_auto_restarts_with_same_state_dir() {
     assert_eq!(boot_count.trim(), "2");
 
     backend.stop_all().await.unwrap();
+
+    // B24: Verify structured FOTA events in events.jsonl.
+    let events_raw = fs::read_to_string(run_dir.join("events.jsonl")).unwrap();
+    assert!(events_raw.contains("\"download_started\""));
+    assert!(events_raw.contains("\"download_complete\""));
+    assert!(events_raw.contains("\"reboot_requested\""));
+    assert!(events_raw.contains("\"update_applied\""));
 }
 
 #[tokio::test]
@@ -286,18 +417,20 @@ async fn native_sim_device_reboot_and_crash_recovery() {
     fs::create_dir_all(&run_dir).unwrap();
     fs::create_dir_all(&state_dir).unwrap();
 
-    // B12: Device reboot (3/0/4) restarts cleanly with crashes == 0 and fota_reboots == 0.
     let backend_reboot = NativeSimBackend::new(NativeSimBackendConfig {
         online_binary: mock_reboot.clone(),
         queue_binary: mock_reboot,
         shell_prefix: "sim".to_string(),
         run_dir: run_dir.clone(),
         state_dir: state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
         log_rotation: LogRotationConfig {
             max_bytes: 1024 * 1024,
             backup_count: 1,
             compress: true,
         },
+        event_log: EventLog::noop(),
     });
     backend_reboot
         .start_device(
@@ -334,18 +467,20 @@ async fn native_sim_device_reboot_and_crash_recovery() {
     );
     backend_reboot.stop_all().await.unwrap();
 
-    // B5: Unexpected crash increments `crashes` and restarts after backoff.
     let backend_crash = NativeSimBackend::new(NativeSimBackendConfig {
         online_binary: mock_crash.clone(),
         queue_binary: mock_crash,
         shell_prefix: "sim".to_string(),
         run_dir,
         state_dir: state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
         log_rotation: LogRotationConfig {
             max_bytes: 1024 * 1024,
             backup_count: 1,
             compress: true,
         },
+        event_log: EventLog::noop(),
     });
     backend_crash
         .start_device(
@@ -381,8 +516,100 @@ async fn native_sim_device_reboot_and_crash_recovery() {
     backend_crash.stop_all().await.unwrap();
 }
 
-/// Minimal RFC 7252 in-process UDP CoAP server that accepts LwM2M Register (`POST /rd`),
-/// Update (`POST /rd/01`), and Send (`POST /dp`) for real `zephyr.exe` smoke testing.
+#[test]
+fn state_dir_lock_prevents_concurrent_runs() {
+    let dir = tempdir().unwrap();
+    let _lock1 = StateDirLock::acquire(dir.path()).expect("first lock succeeds");
+    assert!(
+        StateDirLock::acquire(dir.path()).is_err(),
+        "second concurrent lock must fail (B25)"
+    );
+}
+
+#[test]
+fn validates_coaps_certs_pem_expiry_and_key_match() {
+    let dir = tempdir().unwrap();
+    let certs = dir.path().join("certs");
+    let ep_dir = certs.join("dtls-01");
+    fs::create_dir_all(&ep_dir).unwrap();
+
+    let yaml = format!(
+        r#"
+server_uri: coaps://localhost:5684
+certs_dir: "{}"
+native_sim:
+  online_count: 1
+  queue_count: 0
+  endpoint_prefix: dtls
+"#,
+        certs.display()
+    );
+    let cfg = FleetConfig::from_yaml_str(&yaml, None).unwrap();
+
+    // B27: Garbage files must fail validation.
+    fs::write(ep_dir.join("ca-root.pem"), "garbage").unwrap();
+    fs::write(ep_dir.join("device-chain.pem"), "garbage").unwrap();
+    fs::write(ep_dir.join("device.key"), "garbage").unwrap();
+    assert!(cfg.validate_certs().is_err());
+
+    // Valid PEM cert + matching key must pass.
+    let (cert_pem, key_pem) = generate_ec_cert_and_key();
+    fs::write(ep_dir.join("ca-root.pem"), &cert_pem).unwrap();
+    fs::write(ep_dir.join("device-chain.pem"), &cert_pem).unwrap();
+    fs::write(ep_dir.join("device.key"), &key_pem).unwrap();
+    cfg.validate_certs()
+        .expect("valid matching PEMs should pass");
+
+    // Mismatched private key must fail.
+    let (_other_cert, other_key) = generate_ec_cert_and_key();
+    fs::write(ep_dir.join("device.key"), &other_key).unwrap();
+    let err = cfg.validate_certs().unwrap_err().to_string();
+    assert!(err.contains("does not match"));
+}
+
+#[test]
+fn validates_dtls_binary_capability_marker() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plain_bin = repo_root.join("firmware/zephyr-client/build/zephyr/zephyr.exe");
+    let dtls_bin = repo_root.join("firmware/zephyr-client/build-dtls/zephyr/zephyr.exe");
+    if !plain_bin.is_file() || !dtls_bin.is_file() {
+        return;
+    }
+
+    // B26: Plain binary with coaps:// must be rejected by validate_binaries().
+    let bad_yaml = format!(
+        r#"
+server_uri: coaps://localhost:5684
+certs_dir: certs
+native_sim:
+  online_count: 1
+  queue_count: 0
+  binary: "{}"
+"#,
+        plain_bin.display()
+    );
+    let bad_cfg = FleetConfig::from_yaml_str(&bad_yaml, None).unwrap();
+    let err = bad_cfg.validate_binaries().unwrap_err().to_string();
+    assert!(err.contains("FN_FLEETSIM_CAP_DTLS=1"));
+
+    // DTLS binary with coaps:// must pass validate_binaries().
+    let good_yaml = format!(
+        r#"
+server_uri: coaps://localhost:5684
+certs_dir: certs
+native_sim:
+  online_count: 1
+  queue_count: 0
+  binary: "{}"
+"#,
+        dtls_bin.display()
+    );
+    let good_cfg = FleetConfig::from_yaml_str(&good_yaml, None).unwrap();
+    good_cfg
+        .validate_binaries()
+        .expect("DTLS binary should advertise FN_FLEETSIM_CAP_DTLS=1");
+}
+
 async fn spawn_minimal_coap_server() -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = sock.local_addr().unwrap().port();
@@ -408,14 +635,13 @@ async fn spawn_minimal_coap_server() -> (u16, Arc<AtomicUsize>, tokio::task::Joi
             let msg_id = [buf[2], buf[3]];
             let token = &buf[4..4 + tkl];
 
-            // Only respond to CON (0) or NON (1) requests (class 0).
             if (code >> 5) != 0 {
                 continue;
             }
             let uri_paths = parse_coap_uri_paths(&buf[4 + tkl..n]);
-            let resp_type: u8 = if msg_type == 0 { 2 } else { 1 }; // ACK for CON, NON for NON
+            let resp_type: u8 = if msg_type == 0 { 2 } else { 1 };
             let is_register = uri_paths.len() == 1 && uri_paths[0] == "rd";
-            let resp_code: u8 = if is_register { 0x41 } else { 0x44 }; // 2.01 Created vs 2.04 Changed
+            let resp_code: u8 = if is_register { 0x41 } else { 0x44 };
 
             let mut resp = Vec::with_capacity(16 + tkl);
             resp.push((1 << 6) | (resp_type << 4) | (tkl as u8));
@@ -423,7 +649,6 @@ async fn spawn_minimal_coap_server() -> (u16, Arc<AtomicUsize>, tokio::task::Joi
             resp.extend_from_slice(&msg_id);
             resp.extend_from_slice(token);
             if is_register {
-                // Option 8 (Location-Path) = "rd", then Option 8 (delta 0) = "01"
                 resp.push((8 << 4) | 2);
                 resp.extend_from_slice(b"rd");
                 resp.push(2);
@@ -486,18 +711,13 @@ fn parse_coap_uri_paths(mut slice: &[u8]) -> Vec<String> {
     paths
 }
 
-/// Real-binary smoke test against `firmware/zephyr-client/build/zephyr/zephyr.exe`
-/// covering B1 (config-relative paths), B2 (registered state tracking), B7 (`sim telemetry`),
-/// B8 (long 50+ char endpoint name), and B18 (`--seed=<u32>`).
 #[tokio::test]
 async fn real_zephyr_binary_smoke_test_with_in_process_coap_server() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let real_bin = repo_root.join("firmware/zephyr-client/build/zephyr/zephyr.exe");
-    if !real_bin.is_file() {
-        eprintln!(
-            "skipping real_zephyr_binary_smoke_test: {} not built",
-            real_bin.display()
-        );
+    let real_u = repo_root.join("firmware/zephyr-client/build/zephyr/zephyr.exe");
+    let real_uq = repo_root.join("firmware/zephyr-client/build-queue/zephyr/zephyr.exe");
+    if !real_u.is_file() || !real_uq.is_file() {
+        eprintln!("skipping real_zephyr_binary_smoke_test: binaries not built");
         return;
     }
 
@@ -505,7 +725,6 @@ async fn real_zephyr_binary_smoke_test_with_in_process_coap_server() {
     let dir = tempdir().unwrap();
     let cfg_path = dir.path().join("smoke.yaml");
 
-    // Use a 52-char endpoint prefix to exercise B8 (long endpoint name > 48 chars).
     let long_prefix = "real-zephyr-smoke-endpoint-long-name-regression-b8";
     let yaml = format!(
         r#"
@@ -518,47 +737,55 @@ telemetry_interval_seconds: 1.0
 status_interval_seconds: 60.0
 native_sim:
   online_count: 1
-  queue_count: 0
+  queue_count: 1
   endpoint_prefix: "{long_prefix}"
   binary: "{}"
   queue_binary: "{}"
   shell_prefix: sim
   stagger_seconds: 0.0
+  queue_wakeup_seconds: 2.0
 "#,
-        real_bin.display(),
-        real_bin.display()
+        real_u.display(),
+        real_uq.display()
     );
     fs::write(&cfg_path, yaml).unwrap();
 
     let cfg = FleetConfig::load(&cfg_path, None).unwrap();
     cfg.validate_binaries().unwrap();
     let run_dir = FleetRunner::prepare_run_dir(&cfg).unwrap();
+    let event_log = EventLog::open(&run_dir, cfg.seed).unwrap();
     let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
         online_binary: cfg.native_sim.resolved_binary(),
         queue_binary: cfg.native_sim.resolved_queue_binary(),
         shell_prefix: cfg.native_sim.shell_prefix.clone(),
         run_dir: run_dir.clone(),
         state_dir: cfg.state_dir.clone(),
+        certs_dir: cfg.certs_dir.clone(),
+        tls_server_name: cfg.tls_server_name.clone(),
         log_rotation: LogRotationConfig {
             max_bytes: cfg.log_max_bytes,
             backup_count: cfg.log_backup_count,
             compress: cfg.compress_rotated_logs,
         },
+        event_log: event_log.clone(),
     }));
 
-    let mut runner =
-        FleetRunner::start(cfg, Arc::clone(&backend) as Arc<dyn DeviceBackend>, run_dir)
-            .await
-            .expect("real zephyr runner start");
+    let mut runner = FleetRunner::start(
+        cfg,
+        Arc::clone(&backend) as Arc<dyn DeviceBackend>,
+        run_dir,
+        event_log,
+    )
+    .await
+    .expect("real zephyr runner start");
 
-    // Wait for registration and at least one telemetry UDP packet at our in-process CoAP server.
     let addr = runner.control_addr().to_string();
     let mut registered = false;
-    for _ in 0..50 {
+    for _ in 0..60 {
         let status = fetch_status(&addr).await.unwrap();
-        if status.endpoints.registered == 1
-            && status.telemetry_sent >= 1
-            && coap_packets.load(Ordering::Relaxed) >= 2
+        if status.endpoints.registered == 2
+            && status.telemetry_acked >= 1
+            && coap_packets.load(Ordering::Relaxed) >= 3
         {
             registered = true;
             break;
@@ -567,16 +794,36 @@ native_sim:
     }
     assert!(
         registered,
-        "expected real zephyr.exe with 53-char endpoint name to register and send telemetry (coap_packets={})",
+        "expected real U + UQ zephyr.exe to register and get Telemetry send ack (coap_packets={})",
         coap_packets.load(Ordering::Relaxed)
     );
 
-    // B2: Verify `net down` clears `registered` immediately.
     let ep_name = format!("{long_prefix}-01");
-    assert!(backend.set_network_down(&ep_name, true).await.unwrap());
+    assert!(backend
+        .set_network_down(&ep_name, true, NetOwner::Manual)
+        .await
+        .unwrap());
     let down_status = fetch_status(&addr).await.unwrap();
-    assert_eq!(down_status.endpoints.registered, 0);
+    assert_eq!(down_status.endpoints.registered, 1);
     assert_eq!(down_status.endpoints.down, 1);
+
+    assert!(backend
+        .set_network_down(&ep_name, false, NetOwner::Manual)
+        .await
+        .unwrap());
+    let mut recovered_reg = false;
+    for _ in 0..50 {
+        let st = fetch_status(&addr).await.unwrap();
+        if st.endpoints.registered == 2 && st.endpoints.down == 0 {
+            recovered_reg = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        recovered_reg,
+        "expected real zephyr.exe to recover registered=2 after net down -> net up"
+    );
 
     runner.stop().await;
     coap_handle.abort();

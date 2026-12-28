@@ -3,13 +3,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `NativeSimBackend`: supervises Zephyr `native_sim` processes over their
-//! pseudo-terminal shell and handles FOTA reboots, device reboots, and crash backoff.
+//! pseudo-terminal shell via a single per-endpoint supervisor task.
 
-use crate::backend::{DeviceBackend, DeviceMode, DeviceSpec, EndpointSnapshot, TelemetrySample};
+use crate::backend::{
+    DeviceBackend, DeviceMode, DeviceSpec, EndpointSnapshot, ExecResult, NetOwner,
+};
 use crate::config::parse_server_uri;
 use crate::error::FleetSimError;
+use crate::events::{EventCategory, EventLog, EventPhase};
 use crate::logs::{LogRotationConfig, SharedLogWriter};
 use async_trait::async_trait;
+use chrono::{SecondsFormat, Utc};
+use serde_json::json;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -23,7 +28,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{oneshot, Mutex, Notify, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
 use tokio::time::{sleep, timeout, Instant};
 
 const DEFAULT_PROMPT: &str = "uart:~$ ";
@@ -44,7 +49,15 @@ pub struct NativeSimBackendConfig {
     pub shell_prefix: String,
     pub run_dir: PathBuf,
     pub state_dir: PathBuf,
+    pub certs_dir: Option<PathBuf>,
+    pub tls_server_name: Option<String>,
     pub log_rotation: LogRotationConfig,
+    pub event_log: EventLog,
+}
+
+enum SupervisorCmd {
+    Restart,
+    Stop,
 }
 
 /// Process-backed LwM2M device backend using Zephyr `native_sim` binaries.
@@ -59,13 +72,23 @@ struct NativeSimNode {
     spec: DeviceSpec,
     binary: PathBuf,
     state_dir: PathBuf,
-    resolved_server_uri: String,
+    cert_dir: Option<PathBuf>,
+    tls_server_name: Option<String>,
+    log_path: PathBuf,
+    resolved_server_uri: StdMutex<String>,
     shell_prefix: String,
     process_log: SharedLogWriter,
     shell_log: SharedLogWriter,
+    event_log: EventLog,
     /// Serializes shell commands and process restarts for this endpoint.
     shell_lock: Mutex<Option<Arc<NativeSimShell>>>,
+    /// Command channel to this endpoint's single supervisor task (B20).
+    cmd_tx: StdMutex<Option<mpsc::UnboundedSender<SupervisorCmd>>>,
     pid: StdMutex<Option<u32>>,
+    /// Owner of current simulated network-down state (B32).
+    net_owner: StdMutex<Option<NetOwner>>,
+    last_ack_at: StdMutex<Option<String>>,
+    starting: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     registered: Arc<AtomicBool>,
     net_down: Arc<AtomicBool>,
@@ -73,7 +96,10 @@ struct NativeSimNode {
     device_reboot_pending: Arc<AtomicBool>,
     fota_reboots: Arc<AtomicU64>,
     crashes: Arc<AtomicU64>,
-    telemetry_sent: Arc<AtomicU64>,
+    telemetry_queued: Arc<AtomicU64>,
+    telemetry_acked: Arc<AtomicU64>,
+    telemetry_rejected: Arc<AtomicU64>,
+    telemetry_timed_out: Arc<AtomicU64>,
     telemetry_failed: Arc<AtomicU64>,
     supports_combined_telemetry: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
@@ -97,6 +123,68 @@ impl NativeSimBackend {
     async fn get_node(&self, endpoint: &str) -> Option<Arc<NativeSimNode>> {
         self.nodes.read().await.get(endpoint).cloned()
     }
+
+    fn create_node(
+        &self,
+        spec: DeviceSpec,
+        server_uri: String,
+    ) -> Result<Arc<NativeSimNode>, FleetSimError> {
+        let binary = match spec.mode {
+            DeviceMode::U => self.cfg.online_binary.clone(),
+            DeviceMode::UQ => self.cfg.queue_binary.clone(),
+        };
+        let state_dir = self.cfg.state_dir.join(&spec.endpoint);
+        fs::create_dir_all(&state_dir)?;
+
+        let cert_dir = self
+            .cfg
+            .certs_dir
+            .as_ref()
+            .map(|root| root.join(&spec.endpoint));
+
+        let log_path = self.cfg.run_dir.join(format!("{}.log", spec.endpoint));
+        let process_log = SharedLogWriter::new(log_path.clone(), self.cfg.log_rotation)?;
+        let shell_log = SharedLogWriter::new(
+            self.cfg
+                .run_dir
+                .join(format!("{}-shell.log", spec.endpoint)),
+            self.cfg.log_rotation,
+        )?;
+
+        Ok(Arc::new(NativeSimNode {
+            spec,
+            binary,
+            state_dir,
+            cert_dir,
+            tls_server_name: self.cfg.tls_server_name.clone(),
+            log_path,
+            resolved_server_uri: StdMutex::new(server_uri),
+            shell_prefix: self.cfg.shell_prefix.clone(),
+            process_log,
+            shell_log,
+            event_log: self.cfg.event_log.clone(),
+            shell_lock: Mutex::new(None),
+            cmd_tx: StdMutex::new(None),
+            pid: StdMutex::new(None),
+            net_owner: StdMutex::new(None),
+            last_ack_at: StdMutex::new(None),
+            starting: Arc::new(AtomicBool::new(true)),
+            alive: Arc::new(AtomicBool::new(false)),
+            registered: Arc::new(AtomicBool::new(false)),
+            net_down: Arc::new(AtomicBool::new(false)),
+            fota_reboot_pending: Arc::new(AtomicBool::new(false)),
+            device_reboot_pending: Arc::new(AtomicBool::new(false)),
+            fota_reboots: Arc::new(AtomicU64::new(0)),
+            crashes: Arc::new(AtomicU64::new(0)),
+            telemetry_queued: Arc::new(AtomicU64::new(0)),
+            telemetry_acked: Arc::new(AtomicU64::new(0)),
+            telemetry_rejected: Arc::new(AtomicU64::new(0)),
+            telemetry_timed_out: Arc::new(AtomicU64::new(0)),
+            telemetry_failed: Arc::new(AtomicU64::new(0)),
+            supports_combined_telemetry: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::clone(&self.stopping),
+        }))
+    }
 }
 
 #[async_trait]
@@ -105,97 +193,112 @@ impl DeviceBackend for NativeSimBackend {
         "native_sim"
     }
 
+    /// B21: Pre-populate all configured endpoints in `starting` state before launch.
+    async fn pre_register_endpoints(&self, specs: &[DeviceSpec]) -> Result<(), FleetSimError> {
+        let mut nodes = self.nodes.write().await;
+        let mut order = self.order.write().await;
+        for spec in specs {
+            if !nodes.contains_key(&spec.endpoint) {
+                let node = self.create_node(spec.clone(), String::new())?;
+                nodes.insert(spec.endpoint.clone(), node);
+                order.push(spec.endpoint.clone());
+            }
+        }
+        Ok(())
+    }
+
     async fn start_device(&self, spec: DeviceSpec, server_uri: &str) -> Result<(), FleetSimError> {
-        let resolved_uri = resolve_server_uri_ipv4(server_uri).await?;
-        let binary = match spec.mode {
-            DeviceMode::U => self.cfg.online_binary.clone(),
-            DeviceMode::UQ => self.cfg.queue_binary.clone(),
+        let resolved_uri = resolve_server_uri_for_client(server_uri).await?;
+
+        let node = match self.get_node(&spec.endpoint).await {
+            Some(existing) => {
+                if let Ok(mut u) = existing.resolved_server_uri.lock() {
+                    *u = resolved_uri;
+                }
+                existing
+            }
+            None => {
+                let created = self.create_node(spec.clone(), resolved_uri)?;
+                {
+                    let mut map = self.nodes.write().await;
+                    map.insert(spec.endpoint.clone(), Arc::clone(&created));
+                }
+                {
+                    let mut order = self.order.write().await;
+                    order.push(spec.endpoint.clone());
+                }
+                created
+            }
         };
 
-        let state_dir = self.cfg.state_dir.join(&spec.endpoint);
-        fs::create_dir_all(&state_dir)?;
-
-        let process_log = SharedLogWriter::new(
-            self.cfg.run_dir.join(format!("{}.log", spec.endpoint)),
-            self.cfg.log_rotation,
-        )?;
-        let shell_log = SharedLogWriter::new(
-            self.cfg
-                .run_dir
-                .join(format!("{}-shell.log", spec.endpoint)),
-            self.cfg.log_rotation,
-        )?;
-
-        let node = Arc::new(NativeSimNode {
-            spec: spec.clone(),
-            binary,
-            state_dir,
-            resolved_server_uri: resolved_uri,
-            shell_prefix: self.cfg.shell_prefix.clone(),
-            process_log,
-            shell_log,
-            shell_lock: Mutex::new(None),
-            pid: StdMutex::new(None),
-            alive: Arc::new(AtomicBool::new(false)),
-            registered: Arc::new(AtomicBool::new(false)),
-            net_down: Arc::new(AtomicBool::new(false)),
-            fota_reboot_pending: Arc::new(AtomicBool::new(false)),
-            device_reboot_pending: Arc::new(AtomicBool::new(false)),
-            fota_reboots: Arc::new(AtomicU64::new(0)),
-            crashes: Arc::new(AtomicU64::new(0)),
-            telemetry_sent: Arc::new(AtomicU64::new(0)),
-            telemetry_failed: Arc::new(AtomicU64::new(0)),
-            supports_combined_telemetry: Arc::new(AtomicBool::new(true)),
-            stopping: Arc::clone(&self.stopping),
-        });
-
-        // Register node before spawning so even a failed start is visible in snapshots (B6).
-        {
-            let mut map = self.nodes.write().await;
-            map.insert(spec.endpoint.clone(), Arc::clone(&node));
-        }
-        {
-            let mut order = self.order.write().await;
-            order.push(spec.endpoint.clone());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        if let Ok(mut guard) = node.cmd_tx.lock() {
+            *guard = Some(cmd_tx);
         }
 
-        let spawned = spawn_and_start_instance(&node, 1).await?;
-        {
-            let mut guard = node.shell_lock.lock().await;
-            *guard = Some(Arc::clone(&spawned.shell));
+        let spawn_res = spawn_and_start_instance(&node, 1).await;
+        node.starting.store(false, Ordering::Release);
+
+        match spawn_res {
+            Ok(spawned) => {
+                {
+                    let mut guard = node.shell_lock.lock().await;
+                    *guard = Some(Arc::clone(&spawned.shell));
+                }
+                node.event_log.record(
+                    Some(&spec.endpoint),
+                    EventCategory::Lifecycle,
+                    EventPhase::Applied,
+                    json!({"event": "endpoint_started", "mode": format!("{:?}", spec.mode), "cohort": spec.cohort}),
+                );
+
+                // B20: Single supervisor task owns all subsequent restarts & backoff.
+                let sup_node = Arc::clone(&node);
+                tokio::spawn(async move {
+                    supervise_node(sup_node, Some(spawned.child), cmd_rx).await;
+                });
+                Ok(())
+            }
+            Err(err) => {
+                // Still spawn the idle supervisor so a later manual `restart` uses the same single owner.
+                let sup_node = Arc::clone(&node);
+                tokio::spawn(async move {
+                    supervise_node(sup_node, None, cmd_rx).await;
+                });
+                Err(err)
+            }
         }
-
-        let sup_node = Arc::clone(&node);
-        tokio::spawn(async move {
-            supervise_node(sup_node, spawned.child).await;
-        });
-
-        Ok(())
     }
 
     async fn send_telemetry(
         &self,
         endpoint: &str,
-        sample: TelemetrySample,
+        readings: &[(&str, f64)],
     ) -> Result<bool, FleetSimError> {
         let Some(node) = self.get_node(endpoint).await else {
             return Ok(false);
         };
-        if node.net_down.load(Ordering::Acquire) || !node.alive.load(Ordering::Acquire) {
+        if node.net_down.load(Ordering::Acquire)
+            || !node.alive.load(Ordering::Acquire)
+            || !node.registered.load(Ordering::Acquire)
+        {
             return Ok(false);
         }
 
         let guard = node.shell_lock.lock().await;
-        if node.net_down.load(Ordering::Acquire) || !node.alive.load(Ordering::Acquire) {
+        if node.net_down.load(Ordering::Acquire)
+            || !node.alive.load(Ordering::Acquire)
+            || !node.registered.load(Ordering::Acquire)
+        {
             return Ok(false);
         }
         let Some(shell) = guard.as_ref() else {
             return Ok(false);
         };
 
-        match send_telemetry_over_shell(&node, shell, sample).await {
+        match send_readings_over_shell(&node, shell, readings).await {
             Ok(()) => {
-                node.telemetry_sent.fetch_add(1, Ordering::AcqRel);
+                node.telemetry_queued.fetch_add(1, Ordering::AcqRel);
                 Ok(true)
             }
             Err(err) => {
@@ -208,7 +311,7 @@ impl DeviceBackend for NativeSimBackend {
     async fn queue_wakeup(
         &self,
         endpoint: &str,
-        sample: Option<TelemetrySample>,
+        readings: Option<&[(&str, f64)]>,
     ) -> Result<bool, FleetSimError> {
         let Some(node) = self.get_node(endpoint).await else {
             return Ok(false);
@@ -216,12 +319,16 @@ impl DeviceBackend for NativeSimBackend {
         if node.spec.mode != DeviceMode::UQ
             || node.net_down.load(Ordering::Acquire)
             || !node.alive.load(Ordering::Acquire)
+            || !node.registered.load(Ordering::Acquire)
         {
             return Ok(false);
         }
 
         let guard = node.shell_lock.lock().await;
-        if node.net_down.load(Ordering::Acquire) || !node.alive.load(Ordering::Acquire) {
+        if node.net_down.load(Ordering::Acquire)
+            || !node.alive.load(Ordering::Acquire)
+            || !node.registered.load(Ordering::Acquire)
+        {
             return Ok(false);
         }
         let Some(shell) = guard.as_ref() else {
@@ -229,10 +336,10 @@ impl DeviceBackend for NativeSimBackend {
         };
 
         shell.command("lwm2m update", CMD_TIMEOUT, true).await?;
-        if let Some(s) = sample {
-            match send_telemetry_over_shell(&node, shell, s).await {
+        if let Some(items) = readings {
+            match send_readings_over_shell(&node, shell, items).await {
                 Ok(()) => {
-                    node.telemetry_sent.fetch_add(1, Ordering::AcqRel);
+                    node.telemetry_queued.fetch_add(1, Ordering::AcqRel);
                 }
                 Err(err) => {
                     node.telemetry_failed.fetch_add(1, Ordering::AcqRel);
@@ -243,22 +350,51 @@ impl DeviceBackend for NativeSimBackend {
         Ok(true)
     }
 
-    async fn set_network_down(&self, endpoint: &str, down: bool) -> Result<bool, FleetSimError> {
+    /// B32: Track desired network state owner (`Churn` vs `Manual`) so neither clobbers the other.
+    async fn set_network_down(
+        &self,
+        endpoint: &str,
+        down: bool,
+        owner: NetOwner,
+    ) -> Result<bool, FleetSimError> {
         let Some(node) = self.get_node(endpoint).await else {
-            return Ok(false);
+            return Err(FleetSimError::Backend {
+                endpoint: endpoint.to_string(),
+                message: "unknown endpoint".into(),
+            });
         };
+
+        // Check owner policy before touching the shell.
+        {
+            let cur_owner = node.net_owner.lock().ok().and_then(|g| *g);
+            if owner == NetOwner::Churn {
+                if cur_owner == Some(NetOwner::Manual) {
+                    return Ok(false);
+                }
+                if !down && cur_owner != Some(NetOwner::Churn) {
+                    return Ok(false);
+                }
+            }
+        }
+
         if !node.alive.load(Ordering::Acquire) {
-            if !down {
+            if owner == NetOwner::Manual {
+                if let Ok(mut g) = node.net_owner.lock() {
+                    *g = if down { Some(NetOwner::Manual) } else { None };
+                }
+            } else if !down {
                 node.net_down.store(false, Ordering::Release);
+                if let Ok(mut g) = node.net_owner.lock() {
+                    if *g == Some(NetOwner::Churn) {
+                        *g = None;
+                    }
+                }
             }
             return Ok(false);
         }
 
         let guard = node.shell_lock.lock().await;
         if !node.alive.load(Ordering::Acquire) {
-            if !down {
-                node.net_down.store(false, Ordering::Release);
-            }
             return Ok(false);
         }
         let Some(shell) = guard.as_ref() else {
@@ -272,11 +408,84 @@ impl DeviceBackend for NativeSimBackend {
         };
         shell.command(&cmd, CMD_TIMEOUT, true).await?;
         node.net_down.store(down, Ordering::Release);
+        if let Ok(mut g) = node.net_owner.lock() {
+            *g = if down { Some(owner) } else { None };
+        }
         if down {
-            // B2: immediately reflect loss of registration when network goes down.
-            node.registered.store(false, Ordering::Release);
+            // B24: Emit registration cleared event whenever registered transitions true -> false.
+            clear_registered(&node, "net_down");
         }
         Ok(true)
+    }
+
+    /// B20: Route all manual restarts through the endpoint's single supervisor channel.
+    async fn restart_endpoint(&self, endpoint: &str) -> Result<(), FleetSimError> {
+        let Some(node) = self.get_node(endpoint).await else {
+            return Err(FleetSimError::Backend {
+                endpoint: endpoint.to_string(),
+                message: "unknown endpoint".into(),
+            });
+        };
+        let tx = node
+            .cmd_tx
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| FleetSimError::Backend {
+                endpoint: endpoint.to_string(),
+                message: "endpoint is still starting; retry after startup completes".into(),
+            })?;
+        tx.send(SupervisorCmd::Restart)
+            .map_err(|_| FleetSimError::Backend {
+                endpoint: endpoint.to_string(),
+                message: "endpoint supervisor is no longer running".into(),
+            })?;
+        Ok(())
+    }
+
+    async fn exec_command(
+        &self,
+        endpoint: &str,
+        command: &str,
+    ) -> Result<ExecResult, FleetSimError> {
+        let Some(node) = self.get_node(endpoint).await else {
+            return Err(FleetSimError::Backend {
+                endpoint: endpoint.to_string(),
+                message: "unknown endpoint".into(),
+            });
+        };
+        if !node.alive.load(Ordering::Acquire) {
+            return Err(FleetSimError::Backend {
+                endpoint: endpoint.to_string(),
+                message: "endpoint is not alive".into(),
+            });
+        }
+        let guard = node.shell_lock.lock().await;
+        let Some(shell) = guard.as_ref() else {
+            return Err(FleetSimError::Backend {
+                endpoint: endpoint.to_string(),
+                message: "endpoint shell unavailable".into(),
+            });
+        };
+        let lines = shell.command(command, CMD_TIMEOUT, false).await?;
+        let ok = !lines.iter().any(|l| is_shell_error(l));
+        Ok(ExecResult { ok, lines })
+    }
+
+    async fn read_logs(&self, endpoint: &str, lines: usize) -> Result<Vec<String>, FleetSimError> {
+        let Some(node) = self.get_node(endpoint).await else {
+            return Err(FleetSimError::Backend {
+                endpoint: endpoint.to_string(),
+                message: "unknown endpoint".into(),
+            });
+        };
+        let content = fs::read_to_string(&node.log_path).unwrap_or_default();
+        let all_lines: Vec<String> = content.lines().map(str::to_string).collect();
+        if lines == 0 || all_lines.len() <= lines {
+            Ok(all_lines)
+        } else {
+            Ok(all_lines[all_lines.len() - lines..].to_vec())
+        }
     }
 
     async fn snapshots(&self) -> Vec<EndpointSnapshot> {
@@ -285,19 +494,28 @@ impl DeviceBackend for NativeSimBackend {
         order
             .iter()
             .filter_map(|ep| nodes.get(ep))
-            .map(|n| EndpointSnapshot {
-                endpoint: n.spec.endpoint.clone(),
-                mode: n.spec.mode,
-                cohort: n.spec.cohort.clone(),
-                tags: n.spec.tags.clone(),
-                alive: n.alive.load(Ordering::Acquire),
-                registered: n.registered.load(Ordering::Acquire),
-                net_down: n.net_down.load(Ordering::Acquire),
-                fw_version: read_persisted_fw_version(&n.state_dir),
-                fota_reboots: n.fota_reboots.load(Ordering::Acquire),
-                crashes: n.crashes.load(Ordering::Acquire),
-                telemetry_sent: n.telemetry_sent.load(Ordering::Acquire),
-                telemetry_failed: n.telemetry_failed.load(Ordering::Acquire),
+            .map(|n| {
+                let queued = n.telemetry_queued.load(Ordering::Acquire);
+                EndpointSnapshot {
+                    endpoint: n.spec.endpoint.clone(),
+                    mode: n.spec.mode,
+                    cohort: n.spec.cohort.clone(),
+                    tags: n.spec.tags.clone(),
+                    starting: n.starting.load(Ordering::Acquire),
+                    alive: n.alive.load(Ordering::Acquire),
+                    registered: n.registered.load(Ordering::Acquire),
+                    net_down: n.net_down.load(Ordering::Acquire),
+                    fw_version: read_persisted_fw_version(&n.state_dir),
+                    fota_reboots: n.fota_reboots.load(Ordering::Acquire),
+                    crashes: n.crashes.load(Ordering::Acquire),
+                    telemetry_sent: queued,
+                    telemetry_failed: n.telemetry_failed.load(Ordering::Acquire),
+                    telemetry_queued: queued,
+                    telemetry_acked: n.telemetry_acked.load(Ordering::Acquire),
+                    telemetry_rejected: n.telemetry_rejected.load(Ordering::Acquire),
+                    telemetry_timed_out: n.telemetry_timed_out.load(Ordering::Acquire),
+                    last_ack_at: n.last_ack_at.lock().ok().and_then(|g| g.clone()),
+                }
             })
             .collect()
     }
@@ -311,6 +529,11 @@ impl DeviceBackend for NativeSimBackend {
         };
 
         for node in &all_nodes {
+            if let Ok(guard) = node.cmd_tx.lock() {
+                if let Some(ref tx) = *guard {
+                    let _ = tx.send(SupervisorCmd::Stop);
+                }
+            }
             if let Ok(guard) = node.pid.lock() {
                 if let Some(pid) = *guard {
                     send_signal(pid, libc::SIGTERM);
@@ -336,8 +559,9 @@ impl DeviceBackend for NativeSimBackend {
             } else if let Ok(mut guard) = node.pid.lock() {
                 *guard = None;
             }
+            node.starting.store(false, Ordering::Release);
             node.alive.store(false, Ordering::Release);
-            node.registered.store(false, Ordering::Release);
+            clear_registered(node, "fleet_stop");
             let mut shell_guard = node.shell_lock.lock().await;
             if let Some(shell) = shell_guard.take() {
                 shell.notify.notify_waiters();
@@ -348,15 +572,40 @@ impl DeviceBackend for NativeSimBackend {
     }
 }
 
-async fn send_telemetry_over_shell(
+fn clear_registered(node: &NativeSimNode, reason: &str) {
+    if node.registered.swap(false, Ordering::AcqRel) {
+        node.event_log.record(
+            Some(&node.spec.endpoint),
+            EventCategory::Registration,
+            EventPhase::Cleared,
+            json!({"reason": reason}),
+        );
+    }
+}
+
+fn touch_last_ack(last_ack: &StdMutex<Option<String>>) {
+    if let Ok(mut guard) = last_ack.lock() {
+        *guard = Some(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true));
+    }
+}
+
+async fn send_readings_over_shell(
     node: &NativeSimNode,
     shell: &NativeSimShell,
-    sample: TelemetrySample,
+    readings: &[(&str, f64)],
 ) -> Result<(), FleetSimError> {
-    if node.supports_combined_telemetry.load(Ordering::Acquire) {
+    if readings.is_empty() {
+        return Ok(());
+    }
+
+    if readings.len() == 2
+        && readings[0].0 == "3303/0/5700"
+        && readings[1].0 == "3304/0/5700"
+        && node.supports_combined_telemetry.load(Ordering::Acquire)
+    {
         let cmd = format!(
             "{} telemetry {:.2} {:.2}",
-            node.shell_prefix, sample.temperature_c, sample.humidity_pct
+            node.shell_prefix, readings[0].1, readings[1].1
         );
         match shell.command(&cmd, CMD_TIMEOUT, true).await {
             Ok(_) => return Ok(()),
@@ -370,23 +619,23 @@ async fn send_telemetry_over_shell(
         }
     }
 
-    // Fallback for external binaries that only implement standard lwm2m shell commands.
+    let mut paths = Vec::with_capacity(readings.len());
+    for (path, val) in readings {
+        shell
+            .command(
+                &format!("lwm2m write {path} -f {val:.2}"),
+                CMD_TIMEOUT,
+                true,
+            )
+            .await?;
+        paths.push(*path);
+    }
     shell
         .command(
-            &format!("lwm2m write 3303/0/5700 -f {:.2}", sample.temperature_c),
+            &format!("lwm2m send {}", paths.join(" ")),
             CMD_TIMEOUT,
             true,
         )
-        .await?;
-    shell
-        .command(
-            &format!("lwm2m write 3304/0/5700 -f {:.2}", sample.humidity_pct),
-            CMD_TIMEOUT,
-            true,
-        )
-        .await?;
-    shell
-        .command("lwm2m send 3303/0/5700 3304/0/5700", CMD_TIMEOUT, true)
         .await?;
     Ok(())
 }
@@ -414,9 +663,9 @@ fn read_persisted_fw_version(state_dir: &Path) -> String {
     "1.0.0".to_string()
 }
 
-fn clear_node_process_state(node: &NativeSimNode) {
+fn clear_node_process_state(node: &NativeSimNode, reason: &str) {
     node.alive.store(false, Ordering::Release);
-    node.registered.store(false, Ordering::Release);
+    clear_registered(node, reason);
     if let Ok(mut guard) = node.pid.lock() {
         *guard = None;
     }
@@ -425,7 +674,7 @@ fn clear_node_process_state(node: &NativeSimNode) {
 async fn cleanup_failed_child(node: &NativeSimNode, mut child: Child) {
     let _ = child.kill().await;
     let _ = child.wait().await;
-    clear_node_process_state(node);
+    clear_node_process_state(node, "start_failed");
 }
 
 async fn spawn_and_start_instance(
@@ -438,7 +687,12 @@ async fn spawn_and_start_instance(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    // Derive a unique seed per boot (B18).
+    let server_uri = node
+        .resolved_server_uri
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
     let boot_seed = node
         .spec
         .seed
@@ -454,7 +708,13 @@ async fn spawn_and_start_instance(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    // B3: Ensure child receives SIGTERM if parent dies unexpectedly.
+    if let Some(ref cert_dir) = node.cert_dir {
+        cmd.env("FN_FLEETSIM_CERT_DIR", cert_dir);
+    }
+    if let Some(ref tls_name) = node.tls_server_name {
+        cmd.env("FN_FLEETSIM_TLS_SERVER_NAME", tls_name);
+    }
+
     unsafe {
         cmd.pre_exec(|| {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
@@ -465,7 +725,7 @@ async fn spawn_and_start_instance(
     }
 
     let mut child = cmd.spawn().map_err(|e| {
-        clear_node_process_state(node);
+        clear_node_process_state(node, "spawn_failed");
         FleetSimError::Backend {
             endpoint: node.spec.endpoint.clone(),
             message: format!("failed to spawn {}: {e}", node.binary.display()),
@@ -497,7 +757,6 @@ async fn spawn_and_start_instance(
     let (pty_tx, pty_rx) = oneshot::channel::<String>();
     let (init_tx, init_rx) = oneshot::channel::<()>();
 
-    // B14: Read stderr as raw bytes and decode lossily.
     if let Some(stderr_pipe) = stderr {
         let log = node.process_log.clone();
         tokio::spawn(async move {
@@ -517,13 +776,8 @@ async fn spawn_and_start_instance(
         });
     }
 
-    // B2/B12/B14: Read stdout as raw bytes and decode lossily; track all lifecycle markers.
     {
-        let log = node.process_log.clone();
-        let registered = Arc::clone(&node.registered);
-        let fota_pending = Arc::clone(&node.fota_reboot_pending);
-        let device_reboot_pending = Arc::clone(&node.device_reboot_pending);
-        let endpoint = node.spec.endpoint.clone();
+        let node_ref = Arc::clone(node);
         let mut pty_tx = Some(pty_tx);
         let mut init_tx = Some(init_tx);
 
@@ -537,7 +791,7 @@ async fn spawn_and_start_instance(
                     Ok(_) => {
                         let raw = String::from_utf8_lossy(&buf);
                         let line = raw.trim_end_matches(['\r', '\n']);
-                        log.write_line_async(line).await;
+                        node_ref.process_log.write_line_async(line).await;
 
                         if pty_tx.is_some() {
                             if let Some(pty_path) = extract_pty_path(line) {
@@ -551,29 +805,7 @@ async fn spawn_and_start_instance(
                                 let _ = tx.send(());
                             }
                         }
-                        if line.contains("Registration complete") {
-                            registered.store(true, Ordering::Release);
-                        } else if line.contains("Registration failed")
-                            || line.contains("Registration disconnected")
-                            || line.contains("Registration deregistered")
-                            || line.contains("Network error")
-                        {
-                            registered.store(false, Ordering::Release);
-                        }
-                        if line.contains("FOTA reboot requested") {
-                            fota_pending.store(true, Ordering::SeqCst);
-                            log.write_line_async(&format!(
-                                "[fn_fleetsim] {endpoint}: FOTA reboot requested, will restart on exit"
-                            ))
-                            .await;
-                        }
-                        if line.contains("Device reboot requested") {
-                            device_reboot_pending.store(true, Ordering::SeqCst);
-                            log.write_line_async(&format!(
-                                "[fn_fleetsim] {endpoint}: device reboot requested, will restart on exit"
-                            ))
-                            .await;
-                        }
+                        handle_stdout_markers(&node_ref, line).await;
                     }
                 }
             }
@@ -638,25 +870,226 @@ async fn spawn_and_start_instance(
         ((node.spec.rng_skip as u64 + (boot_count.saturating_sub(1) as u64) * 16) % 1024).max(1);
     let start_cmd = format!(
         "{} start {} {} {}",
-        node.shell_prefix, node.spec.endpoint, node.resolved_server_uri, rng_skip
+        node.shell_prefix, node.spec.endpoint, server_uri, rng_skip
     );
     if let Err(err) = shell.command(&start_cmd, START_CMD_TIMEOUT, true).await {
         cleanup_failed_child(node, child).await;
         return Err(err);
     }
 
+    // B32: Re-apply manual `net down` if endpoint was manually taken down before restart.
+    let manually_down = node
+        .net_owner
+        .lock()
+        .ok()
+        .map(|g| *g == Some(NetOwner::Manual))
+        .unwrap_or(false);
+    if manually_down {
+        let down_cmd = format!("{} net down", node.shell_prefix);
+        if shell.command(&down_cmd, CMD_TIMEOUT, true).await.is_ok() {
+            node.net_down.store(true, Ordering::Release);
+            clear_registered(node, "manual_net_down_reapplied");
+        }
+    }
+
     Ok(SpawnedInstance { child, shell })
 }
 
-async fn supervise_node(node: Arc<NativeSimNode>, mut child: Child) {
-    let mut boot_count: u32 = 1;
+async fn handle_stdout_markers(node: &NativeSimNode, line: &str) {
+    let endpoint = &node.spec.endpoint;
+
+    if line.contains("Registration complete") || line.contains("Registration update complete") {
+        touch_last_ack(&node.last_ack_at);
+        let prev = node.registered.swap(true, Ordering::AcqRel);
+        if !prev {
+            node.event_log.record(
+                Some(endpoint),
+                EventCategory::Registration,
+                EventPhase::Observed,
+                json!({"state": "registered"}),
+            );
+        }
+    } else if let Some(reason) = detect_registration_loss(line) {
+        clear_registered(node, reason);
+    }
+
+    // B22 & B33: Telemetry confirmation callbacks from sensors.c.
+    if line.contains("Telemetry send ack") {
+        node.telemetry_acked.fetch_add(1, Ordering::AcqRel);
+        touch_last_ack(&node.last_ack_at);
+    } else if line.contains("Telemetry send rejected") {
+        node.telemetry_rejected.fetch_add(1, Ordering::AcqRel);
+    } else if line.contains("Telemetry send timeout") {
+        node.telemetry_timed_out.fetch_add(1, Ordering::AcqRel);
+    }
+
+    // B24: Structured FOTA lifecycle events from fota.c.
+    if let Some(idx) = line.find("FOTA download started") {
+        let kv = parse_kv_pairs(&line[idx + "FOTA download started".len()..]);
+        node.event_log.record(
+            Some(endpoint),
+            EventCategory::Fota,
+            EventPhase::Applied,
+            json!({"event": "download_started", "uri": kv.get("uri")}),
+        );
+    } else if let Some(idx) = line.find("FOTA download failed") {
+        let kv = parse_kv_pairs(&line[idx + "FOTA download failed".len()..]);
+        node.event_log.record(
+            Some(endpoint),
+            EventCategory::Fota,
+            EventPhase::Observed,
+            json!({"event": "download_failed", "uri": kv.get("uri"), "result": kv.get("result")}),
+        );
+    } else if let Some(idx) = line.find("FOTA download complete") {
+        let kv = parse_kv_pairs(&line[idx + "FOTA download complete".len()..]);
+        node.event_log.record(
+            Some(endpoint),
+            EventCategory::Fota,
+            EventPhase::Observed,
+            json!({"event": "download_complete", "uri": kv.get("uri"), "bytes": kv.get("bytes")}),
+        );
+    } else if let Some(idx) = line.find("FOTA update applied") {
+        let kv = parse_kv_pairs(&line[idx + "FOTA update applied".len()..]);
+        node.event_log.record(
+            Some(endpoint),
+            EventCategory::Fota,
+            EventPhase::Observed,
+            json!({"event": "update_applied", "version": kv.get("version"), "result": kv.get("result")}),
+        );
+    }
+
+    if let Some(idx) = line.find("FOTA reboot requested") {
+        node.fota_reboot_pending.store(true, Ordering::SeqCst);
+        let kv = parse_kv_pairs(&line[idx + "FOTA reboot requested".len()..]);
+        node.event_log.record(
+            Some(endpoint),
+            EventCategory::Fota,
+            EventPhase::Observed,
+            json!({
+                "event": "reboot_requested",
+                "old_version": kv.get("old"),
+                "new_version": kv.get("new"),
+            }),
+        );
+        node.process_log
+            .write_line_async(&format!(
+                "[fn_fleetsim] {endpoint}: FOTA reboot requested, will restart on exit"
+            ))
+            .await;
+    }
+    if line.contains("Device reboot requested") {
+        node.device_reboot_pending.store(true, Ordering::SeqCst);
+        node.event_log.record(
+            Some(endpoint),
+            EventCategory::Lifecycle,
+            EventPhase::Observed,
+            json!({"event": "device_reboot_requested"}),
+        );
+        node.process_log
+            .write_line_async(&format!(
+                "[fn_fleetsim] {endpoint}: device reboot requested, will restart on exit"
+            ))
+            .await;
+    }
+}
+
+fn parse_kv_pairs(rest: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for token in rest.split_whitespace() {
+        if let Some((k, v)) = token.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+fn detect_registration_loss(line: &str) -> Option<&'static str> {
+    if line.contains("Registration failed") {
+        Some("registration_failed")
+    } else if line.contains("Registration disconnected") {
+        Some("disconnected")
+    } else if line.contains("Registration deregistered") {
+        Some("deregistered")
+    } else if line.contains("Network error") {
+        Some("network_error")
+    } else {
+        None
+    }
+}
+
+/// B20 & B23: Single supervisor per endpoint owning all spawns, manual restarts, and crash backoff.
+async fn supervise_node(
+    node: Arc<NativeSimNode>,
+    mut current_child: Option<Child>,
+    mut cmd_rx: mpsc::UnboundedReceiver<SupervisorCmd>,
+) {
+    let mut boot_count: u32 = if current_child.is_some() { 1 } else { 0 };
     let mut consecutive_crashes: u32 = 0;
     let mut started_at = Instant::now();
 
     loop {
-        let exit_status = child.wait().await;
-        // B4: Immediately clear alive/registered/PID on process exit.
-        clear_node_process_state(&node);
+        if node.stopping.load(Ordering::Acquire) {
+            return;
+        }
+
+        // Wait either for the running child to exit or for a manual Restart/Stop command.
+        let mut manual_restart = false;
+        let exit_status = if let Some(ref mut child) = current_child {
+            tokio::select! {
+                status = child.wait() => Some(status),
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(SupervisorCmd::Restart) => {
+                            manual_restart = true;
+                            if let Ok(guard) = node.pid.lock() {
+                                if let Some(pid) = *guard {
+                                    send_signal(pid, libc::SIGTERM);
+                                }
+                            }
+                            let res = match timeout(Duration::from_secs(3), child.wait()).await {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    let _ = child.kill().await;
+                                    child.wait().await
+                                }
+                            };
+                            Some(res)
+                        }
+                        Some(SupervisorCmd::Stop) | None => {
+                            return;
+                        }
+                    }
+                }
+            }
+        } else {
+            // No child running (failed initial start or gave up after crashes): wait for manual Restart.
+            match cmd_rx.recv().await {
+                Some(SupervisorCmd::Restart) => {
+                    manual_restart = true;
+                    consecutive_crashes = 0;
+                    None
+                }
+                Some(SupervisorCmd::Stop) | None => return,
+            }
+        };
+
+        // Child has exited (or none was running).
+        current_child = None;
+        let is_fota = node.fota_reboot_pending.swap(false, Ordering::SeqCst);
+        let is_device_reboot = node.device_reboot_pending.swap(false, Ordering::SeqCst);
+
+        let clear_reason = if node.stopping.load(Ordering::Acquire) {
+            "fleet_stop"
+        } else if is_fota {
+            "fota_reboot"
+        } else if is_device_reboot {
+            "device_reboot"
+        } else if manual_restart {
+            "manual_restart"
+        } else {
+            "crash"
+        };
+        clear_node_process_state(&node, clear_reason);
 
         {
             let mut shell_guard = node.shell_lock.lock().await;
@@ -669,26 +1102,26 @@ async fn supervise_node(node: Arc<NativeSimNode>, mut child: Child) {
             return;
         }
 
-        let is_fota = node.fota_reboot_pending.swap(false, Ordering::SeqCst);
-        let is_device_reboot = node.device_reboot_pending.swap(false, Ordering::SeqCst);
-
-        let restart_reason = if is_fota {
+        let mut restart_reason = if is_fota {
             consecutive_crashes = 0;
             node.fota_reboots.fetch_add(1, Ordering::AcqRel);
             "FOTA reboot"
         } else if is_device_reboot {
             consecutive_crashes = 0;
             "device reboot (3/0/4)"
+        } else if manual_restart {
+            consecutive_crashes = 0;
+            "manual restart"
         } else {
-            // B5: Unexpected exit — log status, count crash, and apply bounded backoff.
             if started_at.elapsed() >= Duration::from_secs(HEALTHY_UPTIME_RESET_SECS) {
                 consecutive_crashes = 0;
             }
             consecutive_crashes = consecutive_crashes.saturating_add(1);
             let total_crashes = node.crashes.fetch_add(1, Ordering::AcqRel) + 1;
             let status_desc = match exit_status {
-                Ok(st) => format!("{st}"),
-                Err(e) => format!("wait error: {e}"),
+                Some(Ok(st)) => format!("{st}"),
+                Some(Err(e)) => format!("wait error: {e}"),
+                None => "unknown".to_string(),
             };
             let msg = format!(
                 "[crash] {}: unexpected exit ({status_desc}), total_crashes={total_crashes}",
@@ -696,6 +1129,12 @@ async fn supervise_node(node: Arc<NativeSimNode>, mut child: Child) {
             );
             eprintln!("{msg}");
             node.process_log.write_line_async(&msg).await;
+            node.event_log.record(
+                Some(&node.spec.endpoint),
+                EventCategory::Crash,
+                EventPhase::Observed,
+                json!({"exit_status": status_desc, "total_crashes": total_crashes}),
+            );
 
             if consecutive_crashes > MAX_CONSECUTIVE_CRASH_RESTARTS {
                 let give_up = format!(
@@ -704,63 +1143,168 @@ async fn supervise_node(node: Arc<NativeSimNode>, mut child: Child) {
                 );
                 eprintln!("{give_up}");
                 node.process_log.write_line_async(&give_up).await;
-                return;
+                node.event_log.record(
+                    Some(&node.spec.endpoint),
+                    EventCategory::Crash,
+                    EventPhase::Observed,
+                    json!({"event": "giving_up", "max_restarts": MAX_CONSECUTIVE_CRASH_RESTARTS}),
+                );
+                // Park in child=None state so a manual `restart` can still revive it.
+                continue;
             }
 
             let backoff_secs = (1u64 << (consecutive_crashes - 1)).min(MAX_BACKOFF_SECS);
-            if wait_stopping(&node.stopping, Duration::from_secs(backoff_secs)).await {
-                return;
+            match wait_backoff_or_cmd(
+                &node.stopping,
+                &mut cmd_rx,
+                Duration::from_secs(backoff_secs),
+            )
+            .await
+            {
+                BackoffWake::Stopped => return,
+                BackoffWake::ManualRestart => {
+                    consecutive_crashes = 0;
+                    manual_restart = true;
+                    "manual restart"
+                }
+                BackoffWake::Elapsed => "crash recovery",
             }
-            "crash recovery"
         };
 
-        if (is_fota || is_device_reboot)
-            && wait_stopping(&node.stopping, Duration::from_millis(100)).await
+        if (is_fota || is_device_reboot || manual_restart)
+            && matches!(
+                wait_backoff_or_cmd(&node.stopping, &mut cmd_rx, Duration::from_millis(100)).await,
+                BackoffWake::Stopped
+            )
         {
             return;
         }
 
-        boot_count = boot_count.saturating_add(1);
-        let mut shell_guard = node.shell_lock.lock().await;
-        *shell_guard = None;
-        match spawn_and_start_instance(&node, boot_count).await {
-            Ok(restarted) => {
-                *shell_guard = Some(Arc::clone(&restarted.shell));
-                drop(shell_guard);
-                started_at = Instant::now();
-                node.process_log
-                    .write_line_async(&format!(
-                        "[fn_fleetsim] {}: restarted after {restart_reason} (boot #{boot_count})",
-                        node.spec.endpoint
-                    ))
-                    .await;
-                child = restarted.child;
-            }
-            Err(err) => {
-                drop(shell_guard);
-                clear_node_process_state(&node);
-                let msg = format!(
-                    "[fn_fleetsim] {}: failed to restart after {restart_reason}: {err}",
-                    node.spec.endpoint
-                );
-                eprintln!("{msg}");
-                node.process_log.write_line_async(&msg).await;
+        // Coalesce any duplicate queued Restart commands before spawning (B20).
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, SupervisorCmd::Stop) {
                 return;
+            }
+        }
+
+        // B23: Retry loop if spawning/restarting itself fails (treat as crash with backoff).
+        loop {
+            if node.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            boot_count = boot_count.saturating_add(1);
+            let mut shell_guard = node.shell_lock.lock().await;
+            *shell_guard = None;
+            match spawn_and_start_instance(&node, boot_count).await {
+                Ok(restarted) => {
+                    *shell_guard = Some(Arc::clone(&restarted.shell));
+                    drop(shell_guard);
+                    started_at = Instant::now();
+                    node.process_log
+                        .write_line_async(&format!(
+                            "[fn_fleetsim] {}: restarted after {restart_reason} (boot #{boot_count})",
+                            node.spec.endpoint
+                        ))
+                        .await;
+                    let (cat, phase) = if is_fota {
+                        (EventCategory::Fota, EventPhase::Applied)
+                    } else if is_device_reboot || manual_restart {
+                        (EventCategory::Lifecycle, EventPhase::Applied)
+                    } else {
+                        (EventCategory::Crash, EventPhase::Cleared)
+                    };
+                    node.event_log.record(
+                        Some(&node.spec.endpoint),
+                        cat,
+                        phase,
+                        json!({"event": "restarted", "reason": restart_reason, "boot_count": boot_count}),
+                    );
+                    current_child = Some(restarted.child);
+                    break;
+                }
+                Err(err) => {
+                    drop(shell_guard);
+                    clear_node_process_state(&node, "restart_failed");
+                    consecutive_crashes = consecutive_crashes.saturating_add(1);
+                    let total_crashes = node.crashes.fetch_add(1, Ordering::AcqRel) + 1;
+                    let msg = format!(
+                        "[fn_fleetsim] {}: failed to restart after {restart_reason}: {err} (total_crashes={total_crashes})",
+                        node.spec.endpoint
+                    );
+                    eprintln!("{msg}");
+                    node.process_log.write_line_async(&msg).await;
+                    node.event_log.record(
+                        Some(&node.spec.endpoint),
+                        EventCategory::Crash,
+                        EventPhase::Observed,
+                        json!({"event": "restart_failed", "reason": restart_reason, "error": err.to_string(), "total_crashes": total_crashes}),
+                    );
+
+                    if consecutive_crashes > MAX_CONSECUTIVE_CRASH_RESTARTS {
+                        node.event_log.record(
+                            Some(&node.spec.endpoint),
+                            EventCategory::Crash,
+                            EventPhase::Observed,
+                            json!({"event": "giving_up", "max_restarts": MAX_CONSECUTIVE_CRASH_RESTARTS}),
+                        );
+                        break;
+                    }
+
+                    let backoff_secs = (1u64 << (consecutive_crashes - 1)).min(MAX_BACKOFF_SECS);
+                    match wait_backoff_or_cmd(
+                        &node.stopping,
+                        &mut cmd_rx,
+                        Duration::from_secs(backoff_secs),
+                    )
+                    .await
+                    {
+                        BackoffWake::Stopped => return,
+                        BackoffWake::ManualRestart => {
+                            consecutive_crashes = 0;
+                            restart_reason = "manual restart";
+                        }
+                        BackoffWake::Elapsed => {
+                            restart_reason = "crash recovery";
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-async fn wait_stopping(stopping: &AtomicBool, dur: Duration) -> bool {
+enum BackoffWake {
+    Elapsed,
+    ManualRestart,
+    Stopped,
+}
+
+async fn wait_backoff_or_cmd(
+    stopping: &AtomicBool,
+    cmd_rx: &mut mpsc::UnboundedReceiver<SupervisorCmd>,
+    dur: Duration,
+) -> BackoffWake {
     let deadline = Instant::now() + dur;
     while Instant::now() < deadline {
         if stopping.load(Ordering::Acquire) {
-            return true;
+            return BackoffWake::Stopped;
         }
         let step = (deadline - Instant::now()).min(Duration::from_millis(50));
-        sleep(step).await;
+        tokio::select! {
+            _ = sleep(step) => {}
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SupervisorCmd::Restart) => return BackoffWake::ManualRestart,
+                    Some(SupervisorCmd::Stop) | None => return BackoffWake::Stopped,
+                }
+            }
+        }
     }
-    stopping.load(Ordering::Acquire)
+    if stopping.load(Ordering::Acquire) {
+        BackoffWake::Stopped
+    } else {
+        BackoffWake::Elapsed
+    }
 }
 
 /// Interactive shell driver attached to a `native_sim` UART PTY.
@@ -921,13 +1465,11 @@ impl NativeSimShell {
     }
 }
 
-/// Extract command output up to the shell prompt without depending on exact command echo (B8).
 fn extract_response(buffer: &str, command: &str, prompt: &str) -> Option<String> {
     if command.is_empty() {
         let end = buffer.find(prompt)?;
         return Some(buffer[..end].to_string());
     }
-    // Wait for at least one newline (end of echoed input line or response) before matching prompt.
     let first_nl = buffer.find('\n')?;
     let after_nl = &buffer[first_nl + 1..];
     let end = after_nl.find(prompt)?;
@@ -1017,15 +1559,15 @@ pub fn strip_ansi_and_cr(input: &str) -> String {
     AnsiStripper::new().push(input)
 }
 
-/// Resolve the hostname in `server_uri` to an IPv4 address because Zephyr's
-/// `native_sim` client has no DNS resolver enabled.
-pub async fn resolve_server_uri_ipv4(server_uri: &str) -> Result<String, FleetSimError> {
+/// B19: Preserve hostname for `coaps://` so Zephyr enables TLS peer/hostname verification;
+/// resolve hostname to IPv4 for plain `coap://` (which has no DNS resolver).
+pub async fn resolve_server_uri_for_client(server_uri: &str) -> Result<String, FleetSimError> {
     let parsed = parse_server_uri(server_uri)?;
+    if parsed.scheme == "coaps" {
+        return Ok(format!("coaps://{}:{}", parsed.host, parsed.port));
+    }
     if parsed.host.parse::<Ipv4Addr>().is_ok() {
-        return Ok(format!(
-            "{}://{}:{}",
-            parsed.scheme, parsed.host, parsed.port
-        ));
+        return Ok(format!("coap://{}:{}", parsed.host, parsed.port));
     }
 
     let addrs = tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
@@ -1037,7 +1579,7 @@ pub async fn resolve_server_uri_ipv4(server_uri: &str) -> Result<String, FleetSi
 
     for addr in addrs {
         if let SocketAddr::V4(v4) = addr {
-            return Ok(format!("{}://{}:{}", parsed.scheme, v4.ip(), parsed.port));
+            return Ok(format!("coap://{}:{}", v4.ip(), parsed.port));
         }
     }
 
@@ -1060,7 +1602,6 @@ fn configure_pty(fd: i32) -> std::io::Result<()> {
         if libc::tcsetattr(fd, libc::TCSANOW, &termios) != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // B8: Widen PTY to 512 columns so long endpoint commands do not line-wrap.
         let ws = libc::winsize {
             ws_row: PTY_ROWS,
             ws_col: PTY_COLS,
@@ -1119,22 +1660,22 @@ mod tests {
     fn extract_response_handles_wrapped_or_long_echo() {
         let long_cmd =
             "sim start very-long-endpoint-name-0123456789-abcdef0123456789 coap://127.0.0.1:5683 1";
-        // Simulate 80-column wrapped echo where exact command string never appears contiguously.
         let buf = "sim start very-long-endpoint-name-0123456789-abcdef0123456789 coap://127.0.0.\n1:5683 1\nOK\nuart:~$ ";
         let resp = extract_response(buf, long_cmd, DEFAULT_PROMPT).expect("should match prompt");
         assert!(resp.contains("OK"));
     }
 
     #[tokio::test]
-    async fn resolves_localhost_to_ipv4() {
-        let resolved = resolve_server_uri_ipv4("coap://localhost:5683")
+    async fn resolves_coap_to_ipv4_and_preserves_coaps_hostname() {
+        let resolved = resolve_server_uri_for_client("coap://localhost:5683")
             .await
             .unwrap();
         assert_eq!(resolved, "coap://127.0.0.1:5683");
 
-        let passthrough = resolve_server_uri_ipv4("coap://127.0.0.1:5683")
+        // B19: coaps:// must preserve hostname so Zephyr performs TLS peer verification.
+        let coaps = resolve_server_uri_for_client("coaps://localhost:5684")
             .await
             .unwrap();
-        assert_eq!(passthrough, "coap://127.0.0.1:5683");
+        assert_eq!(coaps, "coaps://localhost:5684");
     }
 }

@@ -21,6 +21,14 @@ pub enum DeviceMode {
     UQ,
 }
 
+/// Owner of an endpoint's simulated network-down state (B32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetOwner {
+    Churn,
+    Manual,
+}
+
 /// Static specification for one simulated endpoint.
 #[derive(Debug, Clone)]
 pub struct DeviceSpec {
@@ -43,6 +51,23 @@ pub struct TelemetrySample {
     pub humidity_pct: f64,
 }
 
+impl TelemetrySample {
+    /// Convert into generalized `(lwm2m_path, value)` readings.
+    pub fn to_readings(&self) -> [(&'static str, f64); 2] {
+        [
+            ("3303/0/5700", self.temperature_c),
+            ("3304/0/5700", self.humidity_pct),
+        ]
+    }
+}
+
+/// Result of executing a shell command on an endpoint (B29).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecResult {
+    pub ok: bool,
+    pub lines: Vec<String>,
+}
+
 /// Point-in-time health and state snapshot of one endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EndpointSnapshot {
@@ -50,6 +75,8 @@ pub struct EndpointSnapshot {
     pub mode: DeviceMode,
     pub cohort: String,
     pub tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub starting: bool,
     pub alive: bool,
     pub registered: bool,
     pub net_down: bool,
@@ -58,12 +85,24 @@ pub struct EndpointSnapshot {
     pub crashes: u64,
     pub telemetry_sent: u64,
     pub telemetry_failed: u64,
+    #[serde(default)]
+    pub telemetry_queued: u64,
+    #[serde(default)]
+    pub telemetry_acked: u64,
+    #[serde(default)]
+    pub telemetry_rejected: u64,
+    #[serde(default)]
+    pub telemetry_timed_out: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ack_at: Option<String>,
 }
 
 impl EndpointSnapshot {
     /// Derived human-readable state label used by `status --endpoints --state`.
     pub fn state_label(&self) -> &'static str {
-        if !self.alive {
+        if self.starting && !self.alive {
+            "starting"
+        } else if !self.alive {
             "dead"
         } else if self.net_down {
             "down"
@@ -76,32 +115,55 @@ impl EndpointSnapshot {
 }
 
 /// Unified interface implemented by device simulation backends
-/// (`NativeSimBackend` in Milestone 1, `LightweightBackend` in Milestone 3).
+/// (`NativeSimBackend` in Milestone 1/2, `LightweightBackend` in Milestone 3).
 #[async_trait]
 pub trait DeviceBackend: Send + Sync {
     /// Short backend identifier (e.g. `"native_sim"`, `"lightweight"`).
     fn name(&self) -> &'static str;
 
+    /// Pre-populate all configured endpoints in `starting` state before launch (B21).
+    async fn pre_register_endpoints(&self, _specs: &[DeviceSpec]) -> Result<(), FleetSimError> {
+        Ok(())
+    }
+
     /// Start and register a simulated endpoint against `server_uri`.
     async fn start_device(&self, spec: DeviceSpec, server_uri: &str) -> Result<(), FleetSimError>;
 
-    /// Write and LwM2M-Send sensor telemetry from an online endpoint.
-    /// Returns `Ok(true)` if sent, `Ok(false)` if skipped (e.g. down or not alive).
+    /// Write and LwM2M-Send generalized `(lwm2m_path, value)` telemetry readings.
+    /// Returns `Ok(true)` if queued, `Ok(false)` if skipped (e.g. down, dead, or unregistered).
     async fn send_telemetry(
         &self,
         endpoint: &str,
-        sample: TelemetrySample,
+        readings: &[(&str, f64)],
     ) -> Result<bool, FleetSimError>;
 
     /// Trigger a Queue Mode (`UQ`) wakeup (`lwm2m update`) and optional telemetry send.
     async fn queue_wakeup(
         &self,
         endpoint: &str,
-        sample: Option<TelemetrySample>,
+        readings: Option<&[(&str, f64)]>,
     ) -> Result<bool, FleetSimError>;
 
-    /// Simulate network down (`down = true`) or recovery (`down = false`) for churn.
-    async fn set_network_down(&self, endpoint: &str, down: bool) -> Result<bool, FleetSimError>;
+    /// Simulate network down (`down = true`) or recovery (`down = false`) with owner tracking (B32).
+    async fn set_network_down(
+        &self,
+        endpoint: &str,
+        down: bool,
+        owner: NetOwner,
+    ) -> Result<bool, FleetSimError>;
+
+    /// Restart an individual endpoint cleanly (preserving persisted state).
+    async fn restart_endpoint(&self, endpoint: &str) -> Result<(), FleetSimError>;
+
+    /// Execute a raw shell command on an endpoint and return success flag + output lines.
+    async fn exec_command(
+        &self,
+        endpoint: &str,
+        command: &str,
+    ) -> Result<ExecResult, FleetSimError>;
+
+    /// Read up to the last `lines` log lines for an endpoint.
+    async fn read_logs(&self, endpoint: &str, lines: usize) -> Result<Vec<String>, FleetSimError>;
 
     /// Return current status snapshots for all endpoints managed by this backend.
     async fn snapshots(&self) -> Vec<EndpointSnapshot>;

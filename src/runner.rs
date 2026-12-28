@@ -3,16 +3,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `FleetRunner`: orchestrates startup, per-endpoint telemetry & UQ wakeups,
-//! churn, control API, and clean `SIGINT`/`SIGTERM` teardown across any `DeviceBackend`.
+//! churn, TCP + Unix control API, Ground-Truth JSONL events, and clean teardown.
 
-use crate::backend::{DeviceBackend, DeviceMode, DeviceSpec, TelemetrySample};
-use crate::config::FleetConfig;
-use crate::control::{start_control_server, ControlState, FleetStatus};
+use crate::backend::{DeviceBackend, DeviceMode, DeviceSpec, NetOwner, TelemetrySample};
+use crate::config::{default_control_socket_path, FleetConfig};
+use crate::control::{
+    bind_control_listeners, serve_control_listeners, BoundControlListeners, ControlState,
+    FleetStatus,
+};
 use crate::error::FleetSimError;
+use crate::events::{EventCategory, EventLog, EventPhase};
 use crate::logs::create_run_log_dir;
+use serde_json::json;
 use std::f64::consts::TAU;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, Semaphore};
@@ -78,34 +83,60 @@ pub struct FleetRunner {
     started_at: Instant,
     control_state: Arc<ControlState>,
     control_addr: SocketAddr,
+    control_socket: PathBuf,
+    event_log: EventLog,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     stopped: bool,
 }
 
 impl FleetRunner {
-    /// Start the control API, launch all configured endpoints with staggering,
+    /// Start the control APIs (binding TCP + Unix socket), launch all configured endpoints,
     /// and spawn background per-endpoint telemetry, UQ wakeup, and churn loops.
     pub async fn start(
         config: FleetConfig,
         backend: Arc<dyn DeviceBackend>,
         run_dir: PathBuf,
+        event_log: EventLog,
     ) -> Result<Self, FleetSimError> {
+        let run_id = run_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("run");
+        let socket_path = config
+            .control_socket
+            .clone()
+            .unwrap_or_else(|| default_control_socket_path(run_id));
+        let bound = bind_control_listeners(config.control_addr, socket_path).await?;
         let (shutdown_tx, _) = watch::channel(false);
-        Self::start_with_options(config, backend, run_dir, RunOptions::default(), shutdown_tx).await
+        Self::start_with_bound(
+            config,
+            backend,
+            run_dir,
+            event_log,
+            bound,
+            RunOptions::default(),
+            shutdown_tx,
+        )
+        .await
     }
 
-    /// Start with explicit `RunOptions` and an external `shutdown_tx` (so signal
-    /// handlers can be installed *before* launching endpoints — B3).
-    pub async fn start_with_options(
+    /// Start using pre-bound control listeners (B25) and an external `shutdown_tx` (B3).
+    pub async fn start_with_bound(
         config: FleetConfig,
         backend: Arc<dyn DeviceBackend>,
         run_dir: PathBuf,
+        event_log: EventLog,
+        bound: BoundControlListeners,
         options: RunOptions,
         shutdown_tx: watch::Sender<bool>,
     ) -> Result<Self, FleetSimError> {
         let started_at = Instant::now();
         let shutdown_rx = shutdown_tx.subscribe();
+
+        // B21: Pre-register all configured endpoints in `starting` state BEFORE serving /status.
+        let specs = config.build_device_specs();
+        backend.pre_register_endpoints(&specs).await?;
 
         let control_state = Arc::new(ControlState {
             started_at,
@@ -113,11 +144,45 @@ impl FleetRunner {
             server_uri: config.server_uri.clone(),
             run_dir: run_dir.display().to_string(),
             backend: Arc::clone(&backend),
+            event_log: event_log.clone(),
         });
 
-        let (control_addr, control_task) =
-            start_control_server(config.control_addr, Arc::clone(&control_state), shutdown_rx)
-                .await?;
+        let latest_sock_link = config.log_dir.join("control.sock");
+        let servers = serve_control_listeners(
+            bound,
+            Some(&latest_sock_link),
+            Arc::clone(&control_state),
+            shutdown_rx,
+        )?;
+
+        // B24: Include full fleet configuration in `fleet_started` ground-truth event.
+        let endpoint_meta: Vec<serde_json::Value> = specs
+            .iter()
+            .map(|s| {
+                json!({
+                    "endpoint": s.endpoint,
+                    "mode": format!("{:?}", s.mode),
+                    "cohort": s.cohort,
+                    "tags": s.tags,
+                })
+            })
+            .collect();
+        event_log.record(
+            None,
+            EventCategory::Lifecycle,
+            EventPhase::Applied,
+            json!({
+                "event": "fleet_started",
+                "target": config.target_name,
+                "server_uri": config.server_uri,
+                "tls_server_name": config.tls_server_name,
+                "control_addr": servers.tcp_addr.to_string(),
+                "control_socket": servers.socket_path.display().to_string(),
+                "online_binary": config.native_sim.binary.display().to_string(),
+                "queue_binary": config.native_sim.queue_binary.display().to_string(),
+                "endpoints": endpoint_meta,
+            }),
+        );
 
         let mut runner = Self {
             config,
@@ -125,13 +190,15 @@ impl FleetRunner {
             run_dir,
             started_at,
             control_state,
-            control_addr,
+            control_addr: servers.tcp_addr,
+            control_socket: servers.socket_path,
+            event_log,
             shutdown_tx,
-            tasks: vec![control_task],
+            tasks: servers.tasks,
             stopped: false,
         };
 
-        if let Err(err) = runner.launch_fleet(options.fail_fast).await {
+        if let Err(err) = runner.launch_fleet(&specs, options.fail_fast).await {
             runner.stop().await;
             return Err(err);
         }
@@ -144,9 +211,14 @@ impl FleetRunner {
         create_run_log_dir(&config.log_dir)
     }
 
-    /// Actual bound address of the HTTP control API.
+    /// Actual bound TCP address of the HTTP control API.
     pub fn control_addr(&self) -> SocketAddr {
         self.control_addr
+    }
+
+    /// Path to the Unix domain socket of the HTTP control API.
+    pub fn control_socket(&self) -> &Path {
+        &self.control_socket
     }
 
     /// Per-run log directory.
@@ -159,8 +231,11 @@ impl FleetRunner {
         self.control_state.snapshot().await
     }
 
-    async fn launch_fleet(&mut self, fail_fast: bool) -> Result<(), FleetSimError> {
-        let specs = self.config.build_device_specs();
+    async fn launch_fleet(
+        &mut self,
+        specs: &[DeviceSpec],
+        fail_fast: bool,
+    ) -> Result<(), FleetSimError> {
         let stagger = Duration::from_secs_f64(self.config.native_sim.stagger_seconds);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
@@ -174,7 +249,8 @@ impl FleetRunner {
             "  Latest link: {}",
             self.config.log_dir.join("latest").display()
         );
-        println!("  Control API: http://{}", self.control_addr);
+        println!("  Control TCP: http://{} (read-only)", self.control_addr);
+        println!("  Control UDS: {} (0600)", self.control_socket.display());
 
         let mut started_specs = Vec::with_capacity(specs.len());
         let mut failed_count = 0usize;
@@ -214,6 +290,12 @@ impl FleetRunner {
                         spec.mode,
                         spec.endpoint
                     );
+                    self.event_log.record(
+                        Some(&spec.endpoint),
+                        EventCategory::Lifecycle,
+                        EventPhase::Observed,
+                        json!({"event": "endpoint_start_failed", "error": err.to_string()}),
+                    );
                     if fail_fast {
                         return Err(err);
                     }
@@ -243,7 +325,6 @@ impl FleetRunner {
         Ok(())
     }
 
-    /// B7: Per-endpoint scheduled telemetry tasks with bounded concurrency.
     fn spawn_telemetry_tasks(&mut self, specs: &[DeviceSpec], semaphore: Arc<Semaphore>) {
         let period_secs = self.config.telemetry_interval_seconds;
         let online_specs: Vec<DeviceSpec> = specs
@@ -277,11 +358,12 @@ impl FleetRunner {
                 loop {
                     let sample =
                         sine_sensor_readings(started_at.elapsed().as_secs_f64(), spec.phase);
+                    let readings = sample.to_readings();
                     if let Ok(_permit) = sem.acquire().await {
                         if *shutdown_rx.borrow() {
                             return;
                         }
-                        if let Err(err) = backend.send_telemetry(&spec.endpoint, sample).await {
+                        if let Err(err) = backend.send_telemetry(&spec.endpoint, &readings).await {
                             eprintln!("[telemetry] {}: send failed: {err}", spec.endpoint);
                         }
                     }
@@ -294,7 +376,6 @@ impl FleetRunner {
         }
     }
 
-    /// B7: Per-endpoint scheduled UQ wakeup tasks with bounded concurrency.
     fn spawn_wakeup_tasks(&mut self, specs: &[DeviceSpec], semaphore: Arc<Semaphore>) {
         let period_secs = self.config.native_sim.queue_wakeup_seconds;
         let uq_specs: Vec<DeviceSpec> = specs
@@ -327,11 +408,11 @@ impl FleetRunner {
                     return;
                 }
                 loop {
-                    let sample = if send_telemetry {
-                        Some(sine_sensor_readings(
-                            started_at.elapsed().as_secs_f64(),
-                            spec.phase,
-                        ))
+                    let readings_arr = if send_telemetry {
+                        Some(
+                            sine_sensor_readings(started_at.elapsed().as_secs_f64(), spec.phase)
+                                .to_readings(),
+                        )
                     } else {
                         None
                     };
@@ -339,7 +420,8 @@ impl FleetRunner {
                         if *shutdown_rx.borrow() {
                             return;
                         }
-                        if let Err(err) = backend.queue_wakeup(&spec.endpoint, sample).await {
+                        let slice_opt = readings_arr.as_ref().map(|r| &r[..]);
+                        if let Err(err) = backend.queue_wakeup(&spec.endpoint, slice_opt).await {
                             eprintln!("[wakeup] {}: update failed: {err}", spec.endpoint);
                         }
                     }
@@ -360,6 +442,7 @@ impl FleetRunner {
 
         let endpoints: Vec<String> = specs.iter().map(|s| s.endpoint.clone()).collect();
         let backend = Arc::clone(&self.backend);
+        let event_log = self.event_log.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         println!(
@@ -383,8 +466,16 @@ impl FleetRunner {
                         break;
                     }
                     let ep = &endpoints[(offset + i) % endpoints.len()];
-                    match backend.set_network_down(ep, true).await {
-                        Ok(true) => downed.push(ep.clone()),
+                    match backend.set_network_down(ep, true, NetOwner::Churn).await {
+                        Ok(true) => {
+                            downed.push(ep.clone());
+                            event_log.record(
+                                Some(ep),
+                                EventCategory::Churn,
+                                EventPhase::Applied,
+                                json!({"state": "down", "down_seconds": churn.down_seconds}),
+                            );
+                        }
                         Ok(false) => {}
                         Err(err) => eprintln!("[churn] {ep}: net down failed: {err}"),
                     }
@@ -408,8 +499,16 @@ impl FleetRunner {
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    match backend.set_network_down(ep, false).await {
-                        Ok(true) => brought_up.push(ep.clone()),
+                    match backend.set_network_down(ep, false, NetOwner::Churn).await {
+                        Ok(true) => {
+                            brought_up.push(ep.clone());
+                            event_log.record(
+                                Some(ep),
+                                EventCategory::Churn,
+                                EventPhase::Cleared,
+                                json!({"state": "up"}),
+                            );
+                        }
                         Ok(false) => {}
                         Err(err) => eprintln!("[churn] {ep}: net up failed: {err}"),
                     }
@@ -479,7 +578,7 @@ impl FleetRunner {
         Ok(())
     }
 
-    /// Stop background tasks, control server, and all simulated endpoints.
+    /// Stop background tasks, control servers, and all simulated endpoints.
     pub async fn stop(&mut self) {
         if self.stopped {
             return;
@@ -487,12 +586,18 @@ impl FleetRunner {
         self.stopped = true;
         let _ = self.shutdown_tx.send(true);
 
-        // Terminate backend processes first so any in-flight shell commands unblock promptly.
         let _ = self.backend.stop_all().await;
 
         for task in self.tasks.drain(..) {
             let _ = task.await;
         }
+
+        self.event_log.record(
+            None,
+            EventCategory::Lifecycle,
+            EventPhase::Cleared,
+            json!({"event": "fleet_stopped", "uptime_seconds": self.started_at.elapsed().as_secs()}),
+        );
     }
 }
 

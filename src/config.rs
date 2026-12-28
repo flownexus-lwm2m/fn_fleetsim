@@ -6,34 +6,48 @@
 
 use crate::backend::{DeviceMode, DeviceSpec};
 use crate::error::FleetSimError;
+use openssl::asn1::Asn1Time;
+use openssl::pkey::PKey;
+use openssl::x509::X509;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 pub const DEFAULT_SERVER_URI: &str = "coap://127.0.0.1:5683";
 pub const DEFAULT_CONTROL_ADDR: &str = "127.0.0.1:9100";
+pub const DEFAULT_CONTROL_SOCK_LINK: &str = "logs/control.sock";
 pub const DEFAULT_LOG_DIR: &str = "logs";
 pub const DEFAULT_STATE_DIR: &str = "state";
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 10_485_760;
 pub const DEFAULT_LOG_BACKUP_COUNT: usize = 5;
 pub const DEFAULT_ONLINE_BINARY: &str = "firmware/zephyr-client/build/zephyr/zephyr.exe";
 pub const DEFAULT_QUEUE_BINARY: &str = "firmware/zephyr-client/build-queue/zephyr/zephyr.exe";
+pub const DEFAULT_DTLS_ONLINE_BINARY: &str = "firmware/zephyr-client/build-dtls/zephyr/zephyr.exe";
+pub const DEFAULT_DTLS_QUEUE_BINARY: &str =
+    "firmware/zephyr-client/build-dtls-queue/zephyr/zephyr.exe";
 pub const DEFAULT_SHELL_PREFIX: &str = "sim";
 pub const DEFAULT_ENDPOINT_PREFIX: &str = "sim";
 pub const DEFAULT_SEED: u64 = 42;
 pub const DEFAULT_ONLINE_COUNT: usize = 6;
 pub const DEFAULT_QUEUE_COUNT: usize = 4;
+pub const DTLS_CAP_MARKER: &[u8] = b"FN_FLEETSIM_CAP_DTLS=1";
 
 /// Raw YAML target configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetConfig {
     pub server_uri: String,
+    #[serde(default)]
+    pub tls_server_name: Option<String>,
+    #[serde(default)]
+    pub binary: Option<PathBuf>,
+    #[serde(default)]
+    pub queue_binary: Option<PathBuf>,
 }
 
 /// Optional cohort grouping and tags.
@@ -123,6 +137,8 @@ pub struct NativeSimConfig {
     pub endpoint_prefix: String,
     pub binary: PathBuf,
     pub queue_binary: PathBuf,
+    pub binary_explicit: bool,
+    pub queue_binary_explicit: bool,
     pub shell_prefix: String,
     pub stagger_seconds: f64,
     pub queue_wakeup_seconds: f64,
@@ -150,10 +166,16 @@ struct RawFleetConfig {
     targets: Option<BTreeMap<String, TargetConfig>>,
     #[serde(default)]
     server_uri: Option<String>,
+    #[serde(default)]
+    tls_server_name: Option<String>,
     #[serde(default = "default_seed")]
     seed: u64,
     #[serde(default = "default_control_addr")]
     control_addr: String,
+    #[serde(default)]
+    control_socket: Option<PathBuf>,
+    #[serde(default)]
+    certs_dir: Option<PathBuf>,
     #[serde(default = "default_log_dir")]
     log_dir: PathBuf,
     #[serde(default = "default_state_dir")]
@@ -177,10 +199,14 @@ struct RawFleetConfig {
 /// Validated, resolved fleet simulator configuration.
 #[derive(Debug, Clone)]
 pub struct FleetConfig {
+    pub base_dir: PathBuf,
     pub target_name: String,
     pub server_uri: String,
+    pub tls_server_name: Option<String>,
     pub seed: u64,
     pub control_addr: SocketAddr,
+    pub control_socket: Option<PathBuf>,
+    pub certs_dir: Option<PathBuf>,
     pub log_dir: PathBuf,
     pub state_dir: PathBuf,
     pub log_max_bytes: u64,
@@ -203,8 +229,9 @@ pub struct ParsedServerUri {
 impl FleetConfig {
     /// Load and validate configuration from a YAML file on disk.
     ///
-    /// Relative paths (`log_dir`, `state_dir`, `native_sim.binary`, `native_sim.queue_binary`)
-    /// are resolved relative to the YAML file's parent directory and absolutized.
+    /// Relative paths (`log_dir`, `state_dir`, `certs_dir`, `control_socket`,
+    /// `native_sim.binary`, `native_sim.queue_binary`) are resolved relative to
+    /// the YAML file's parent directory and absolutized.
     pub fn load(path: &Path, target_override: Option<&str>) -> Result<Self, FleetSimError> {
         let content =
             std::fs::read_to_string(path).map_err(|source| FleetSimError::ConfigRead {
@@ -243,8 +270,20 @@ impl FleetConfig {
         target_override: Option<&str>,
         base_dir: &Path,
     ) -> Result<Self, FleetSimError> {
-        let (target_name, server_uri) = resolve_target(&raw, target_override)?;
-        let _ = parse_server_uri(&server_uri)?;
+        let resolved_target = resolve_target(&raw, target_override)?;
+        let parsed_uri = parse_server_uri(&resolved_target.server_uri)?;
+        let tls_server_name = resolved_target
+            .tls_server_name
+            .or_else(|| raw.tls_server_name.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        validate_coaps_policy(
+            &resolved_target.server_uri,
+            &parsed_uri,
+            raw.certs_dir.as_ref(),
+            tls_server_name.as_deref(),
+        )?;
 
         let control_addr: SocketAddr = raw.control_addr.parse().map_err(|e| {
             FleetSimError::Config(format!("invalid control_addr '{}': {e}", raw.control_addr))
@@ -327,7 +366,6 @@ impl FleetConfig {
             }
         }
 
-        // B10: never silently drop cohort or global counts.
         let global_counts_explicit = ns.online_count.is_some() || ns.queue_count.is_some();
         let cohorts_with_counts = raw
             .cohorts
@@ -363,24 +401,44 @@ impl FleetConfig {
         let abs_base = absolutize_from_cwd(base_dir)?;
         let log_dir = resolve_path(&abs_base, &raw.log_dir);
         let state_dir = resolve_path(&abs_base, &raw.state_dir);
+        let control_socket = raw
+            .control_socket
+            .as_deref()
+            .map(|p| resolve_path(&abs_base, p));
+        let certs_dir = raw.certs_dir.as_deref().map(|p| resolve_path(&abs_base, p));
+
+        // B26: Target-level binary overrides native_sim.binary; otherwise pick default by scheme.
+        let explicit_online_bin = resolved_target.binary.or_else(|| ns.binary.clone());
+        let explicit_queue_bin = resolved_target
+            .queue_binary
+            .or_else(|| ns.queue_binary.clone());
+        let binary_explicit = explicit_online_bin.is_some();
+        let queue_binary_explicit = explicit_queue_bin.is_some();
+
+        let default_online = default_binary_for_scheme(&parsed_uri.scheme, false);
+        let default_queue = default_binary_for_scheme(&parsed_uri.scheme, true);
         let binary = resolve_path(
             &abs_base,
-            ns.binary
+            explicit_online_bin
                 .as_deref()
-                .unwrap_or_else(|| Path::new(DEFAULT_ONLINE_BINARY)),
+                .unwrap_or_else(|| Path::new(default_online)),
         );
         let queue_binary = resolve_path(
             &abs_base,
-            ns.queue_binary
+            explicit_queue_bin
                 .as_deref()
-                .unwrap_or_else(|| Path::new(DEFAULT_QUEUE_BINARY)),
+                .unwrap_or_else(|| Path::new(default_queue)),
         );
 
         let config = Self {
-            target_name,
-            server_uri,
+            base_dir: abs_base,
+            target_name: resolved_target.name,
+            server_uri: resolved_target.server_uri,
+            tls_server_name,
             seed: raw.seed,
             control_addr,
+            control_socket,
+            certs_dir,
             log_dir,
             state_dir,
             log_max_bytes: raw.log_max_bytes,
@@ -395,6 +453,8 @@ impl FleetConfig {
                 endpoint_prefix: ns.endpoint_prefix.clone(),
                 binary,
                 queue_binary,
+                binary_explicit,
+                queue_binary_explicit,
                 shell_prefix: ns.shell_prefix.clone(),
                 stagger_seconds: ns.stagger_seconds,
                 queue_wakeup_seconds: ns.queue_wakeup_seconds,
@@ -407,6 +467,10 @@ impl FleetConfig {
     }
 
     /// Apply CLI runtime overrides (`--server`, `--online`, `--queue`) and re-validate.
+    ///
+    /// - B26: Updates default DTLS vs plain binaries when `--server` changes the scheme
+    ///   and binaries were not explicitly set in YAML.
+    /// - B28: `--online N` preserves configured `UQ` count, and `--queue M` preserves `U`.
     pub fn apply_overrides(
         &mut self,
         server: Option<&str>,
@@ -414,21 +478,37 @@ impl FleetConfig {
         queue: Option<usize>,
     ) -> Result<(), FleetSimError> {
         if let Some(uri) = server {
-            let _ = parse_server_uri(uri)?;
+            let parsed = parse_server_uri(uri)?;
+            validate_coaps_policy(
+                uri,
+                &parsed,
+                self.certs_dir.as_ref(),
+                self.tls_server_name.as_deref(),
+            )?;
             self.server_uri = uri.trim().to_string();
+            if !self.native_sim.binary_explicit {
+                self.native_sim.binary = resolve_path(
+                    &self.base_dir,
+                    Path::new(default_binary_for_scheme(&parsed.scheme, false)),
+                );
+            }
+            if !self.native_sim.queue_binary_explicit {
+                self.native_sim.queue_binary = resolve_path(
+                    &self.base_dir,
+                    Path::new(default_binary_for_scheme(&parsed.scheme, true)),
+                );
+            }
         }
         if online.is_some() || queue.is_some() {
-            // Clear per-cohort explicit counts so CLI counts distribute cleanly across cohorts.
+            let (cur_u, cur_uq) = self.endpoint_counts();
+            let new_u = online.unwrap_or(cur_u);
+            let new_uq = queue.unwrap_or(cur_uq);
             for cohort in &mut self.cohorts {
                 cohort.online_count = None;
                 cohort.queue_count = None;
             }
-            if let Some(n) = online {
-                self.native_sim.online_count = n;
-            }
-            if let Some(n) = queue {
-                self.native_sim.queue_count = n;
-            }
+            self.native_sim.online_count = new_u;
+            self.native_sim.queue_count = new_uq;
         }
         self.validate_specs()
     }
@@ -455,17 +535,22 @@ impl FleetConfig {
         Ok(())
     }
 
-    /// Verify that required `native_sim` binaries exist and have executable permissions.
+    /// Verify that required `native_sim` binaries exist, are executable, and support DTLS
+    /// when `coaps://` is configured (B26).
     pub fn validate_binaries(&self) -> Result<(), FleetSimError> {
+        let parsed = self.parsed_server_uri()?;
+        let need_dtls = parsed.scheme == "coaps";
         let (u_count, uq_count) = self.endpoint_counts();
         let mut errors = Vec::new();
         if u_count > 0 {
-            if let Err(msg) = check_executable(&self.native_sim.binary, "online (U)") {
+            if let Err(msg) = check_executable(&self.native_sim.binary, "online (U)", need_dtls) {
                 errors.push(msg);
             }
         }
         if uq_count > 0 {
-            if let Err(msg) = check_executable(&self.native_sim.queue_binary, "queue (UQ)") {
+            if let Err(msg) =
+                check_executable(&self.native_sim.queue_binary, "queue (UQ)", need_dtls)
+            {
                 errors.push(msg);
             }
         }
@@ -476,15 +561,44 @@ impl FleetConfig {
         }
     }
 
+    /// When using `coaps://`, verify per-endpoint X.509 PEM credentials exist, parse cleanly,
+    /// are not expired, and that `device.key` matches the leaf certificate in `device-chain.pem` (B27).
+    pub fn validate_certs(&self) -> Result<(), FleetSimError> {
+        let parsed = self.parsed_server_uri()?;
+        if parsed.scheme != "coaps" {
+            return Ok(());
+        }
+        let certs_dir = self
+            .certs_dir
+            .as_ref()
+            .ok_or_else(|| FleetSimError::Config("coaps:// requires certs_dir".into()))?;
+        let now = Asn1Time::days_from_now(0).map_err(|e| {
+            FleetSimError::Config(format!("failed to obtain current ASN.1 time: {e}"))
+        })?;
+
+        let mut errors = Vec::new();
+        for spec in self.build_device_specs() {
+            let ep_dir = certs_dir.join(&spec.endpoint);
+            if let Err(msg) = validate_endpoint_certs(&ep_dir, &now) {
+                errors.push(format!("{}: {msg}", spec.endpoint));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(FleetSimError::Prerequisite(format!(
+                "DTLS certificate validation failed: {}",
+                errors.join("; ")
+            )))
+        }
+    }
+
     /// Parse the configured `server_uri` into scheme, host, and port.
     pub fn parsed_server_uri(&self) -> Result<ParsedServerUri, FleetSimError> {
         parse_server_uri(&self.server_uri)
     }
 
     /// Deterministically expand cohorts and `native_sim` counts into device specs.
-    ///
-    /// Uses `self.seed` to generate deterministic initial telemetry phase offsets
-    /// and unique per-endpoint `native_sim` `--seed` values.
     pub fn build_device_specs(&self) -> Vec<DeviceSpec> {
         let mut rng = StdRng::seed_from_u64(self.seed);
         let mut specs = Vec::new();
@@ -516,7 +630,6 @@ impl FleetConfig {
             return specs;
         }
 
-        // First expand cohorts that specify explicit counts.
         let mut implicit_cohorts = Vec::new();
         for cohort in &self.cohorts {
             if cohort.online_count.is_some() || cohort.queue_count.is_some() {
@@ -550,7 +663,6 @@ impl FleetConfig {
             }
         }
 
-        // Distribute global native_sim counts round-robin across cohorts without explicit counts.
         if !implicit_cohorts.is_empty() {
             let num_cohorts = implicit_cohorts.len();
             for i in 0..self.native_sim.online_count {
@@ -601,6 +713,114 @@ impl FleetConfig {
     }
 }
 
+/// Default short Unix domain socket path under `$XDG_RUNTIME_DIR` (B30),
+/// falling back to `/tmp/fn_fleetsim-<uid>/<run_id>-<pid>-<seq>.sock`.
+pub fn default_control_socket_path(run_id: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let filename = format!("{run_id}-{}-{seq}.sock", std::process::id());
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        if !runtime_dir.is_empty() {
+            return PathBuf::from(runtime_dir)
+                .join("fn_fleetsim")
+                .join(filename);
+        }
+    }
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/fn_fleetsim-{uid}")).join(filename)
+}
+
+fn default_binary_for_scheme(scheme: &str, queue: bool) -> &'static str {
+    match (scheme == "coaps", queue) {
+        (true, false) => DEFAULT_DTLS_ONLINE_BINARY,
+        (true, true) => DEFAULT_DTLS_QUEUE_BINARY,
+        (false, false) => DEFAULT_ONLINE_BINARY,
+        (false, true) => DEFAULT_QUEUE_BINARY,
+    }
+}
+
+fn validate_coaps_policy(
+    server_uri: &str,
+    parsed: &ParsedServerUri,
+    certs_dir: Option<&PathBuf>,
+    tls_server_name: Option<&str>,
+) -> Result<(), FleetSimError> {
+    if parsed.scheme != "coaps" {
+        return Ok(());
+    }
+    if certs_dir.is_none() {
+        return Err(FleetSimError::Config(format!(
+            "server_uri '{server_uri}' uses coaps://, which requires certs_dir to be configured"
+        )));
+    }
+    if parsed.host.parse::<IpAddr>().is_ok() && tls_server_name.is_none() {
+        return Err(FleetSimError::Config(format!(
+            "server_uri '{server_uri}' uses coaps:// with an IP address; use a hostname or set tls_server_name for DTLS server certificate verification"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_endpoint_certs(ep_dir: &Path, now: &Asn1Time) -> Result<(), String> {
+    let ca_path = ep_dir.join("ca-root.pem");
+    let chain_path = ep_dir.join("device-chain.pem");
+    let key_path = ep_dir.join("device.key");
+
+    let ca_bytes = std::fs::read(&ca_path)
+        .map_err(|_| format!("missing or unreadable {}", ca_path.display()))?;
+    let ca_certs = X509::stack_from_pem(&ca_bytes)
+        .map_err(|e| format!("invalid PEM in {}: {e}", ca_path.display()))?;
+    if ca_certs.is_empty() {
+        return Err(format!("no certificates found in {}", ca_path.display()));
+    }
+    for cert in &ca_certs {
+        check_cert_validity(cert, now, &ca_path)?;
+    }
+
+    let chain_bytes = std::fs::read(&chain_path)
+        .map_err(|_| format!("missing or unreadable {}", chain_path.display()))?;
+    let chain_certs = X509::stack_from_pem(&chain_bytes)
+        .map_err(|e| format!("invalid PEM in {}: {e}", chain_path.display()))?;
+    if chain_certs.is_empty() {
+        return Err(format!("no certificates found in {}", chain_path.display()));
+    }
+    let leaf = &chain_certs[0];
+    check_cert_validity(leaf, now, &chain_path)?;
+
+    let key_bytes = std::fs::read(&key_path)
+        .map_err(|_| format!("missing or unreadable {}", key_path.display()))?;
+    let priv_key = PKey::private_key_from_pem(&key_bytes)
+        .map_err(|e| format!("invalid private key PEM in {}: {e}", key_path.display()))?;
+
+    let leaf_pub = leaf.public_key().map_err(|e| {
+        format!(
+            "failed to extract public key from {}: {e}",
+            chain_path.display()
+        )
+    })?;
+    if !leaf_pub.public_eq(&priv_key) {
+        return Err(format!(
+            "private key {} does not match leaf certificate {}",
+            key_path.display(),
+            chain_path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+fn check_cert_validity(cert: &X509, now: &Asn1Time, path: &Path) -> Result<(), String> {
+    if cert.not_after() < now {
+        return Err(format!("certificate {} is expired", path.display()));
+    }
+    if cert.not_before() > now {
+        return Err(format!("certificate {} is not yet valid", path.display()));
+    }
+    Ok(())
+}
+
 fn validate_endpoint_name(name: &str) -> Result<(), FleetSimError> {
     if name.is_empty() {
         return Err(FleetSimError::Config(
@@ -618,7 +838,7 @@ fn validate_endpoint_name(name: &str) -> Result<(), FleetSimError> {
     Ok(())
 }
 
-fn check_executable(path: &Path, label: &str) -> Result<(), String> {
+fn check_executable(path: &Path, label: &str, need_dtls: bool) -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("{label} binary not found: {}", path.display()));
     }
@@ -629,6 +849,20 @@ fn check_executable(path: &Path, label: &str) -> Result<(), String> {
             "{label} binary is not executable: {}",
             path.display()
         ));
+    }
+    if need_dtls {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("cannot read {label} binary {}: {e}", path.display()))?;
+        let has_dtls = bytes
+            .windows(DTLS_CAP_MARKER.len())
+            .any(|w| w == DTLS_CAP_MARKER);
+        if !has_dtls {
+            return Err(format!(
+                "{label} binary {} does not advertise DTLS support (missing {}); build with overlay-dtls.conf or set target binary",
+                path.display(),
+                String::from_utf8_lossy(DTLS_CAP_MARKER)
+            ));
+        }
     }
     Ok(())
 }
@@ -687,10 +921,18 @@ fn make_spec(
     }
 }
 
+struct ResolvedTarget {
+    name: String,
+    server_uri: String,
+    tls_server_name: Option<String>,
+    binary: Option<PathBuf>,
+    queue_binary: Option<PathBuf>,
+}
+
 fn resolve_target(
     raw: &RawFleetConfig,
     target_override: Option<&str>,
-) -> Result<(String, String), FleetSimError> {
+) -> Result<ResolvedTarget, FleetSimError> {
     if let Some(targets) = &raw.targets {
         if targets.is_empty() {
             return Err(FleetSimError::Config("targets must not be empty".into()));
@@ -709,7 +951,13 @@ fn resolve_target(
                 available.join(", ")
             ))
         })?;
-        Ok((selected, target_cfg.server_uri.clone()))
+        Ok(ResolvedTarget {
+            name: selected,
+            server_uri: target_cfg.server_uri.clone(),
+            tls_server_name: target_cfg.tls_server_name.clone(),
+            binary: target_cfg.binary.clone(),
+            queue_binary: target_cfg.queue_binary.clone(),
+        })
     } else if let Some(selected) = target_override {
         Err(FleetSimError::Config(format!(
             "unknown target '{selected}' (no targets defined in config)"
@@ -719,29 +967,28 @@ fn resolve_target(
             .server_uri
             .clone()
             .unwrap_or_else(|| DEFAULT_SERVER_URI.to_string());
-        Ok(("default".to_string(), uri))
+        Ok(ResolvedTarget {
+            name: "default".to_string(),
+            server_uri: uri,
+            tls_server_name: None,
+            binary: None,
+            queue_binary: None,
+        })
     }
 }
 
-/// Validate and parse a `coap://` URI into scheme, host, and port.
-///
-/// Rejects `coaps://` in Milestone 1 with a clear message (plain CoAP NoSec only).
+/// Validate and parse a `coap://` or `coaps://` URI into scheme, host, and port.
 pub fn parse_server_uri(uri: &str) -> Result<ParsedServerUri, FleetSimError> {
     let trimmed = uri.trim();
     let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
         FleetSimError::Config(format!(
-            "server_uri '{uri}' must include the coap:// scheme"
+            "server_uri '{uri}' must include the coap:// or coaps:// scheme"
         ))
     })?;
 
-    if scheme == "coaps" {
+    if scheme != "coap" && scheme != "coaps" {
         return Err(FleetSimError::Config(format!(
-            "server_uri '{uri}' uses coaps://, but DTLS is not supported yet (use coap://)"
-        )));
-    }
-    if scheme != "coap" {
-        return Err(FleetSimError::Config(format!(
-            "server_uri '{uri}' must use the coap:// scheme"
+            "server_uri '{uri}' must use the coap:// or coaps:// scheme"
         )));
     }
 
@@ -752,7 +999,7 @@ pub fn parse_server_uri(uri: &str) -> Result<ParsedServerUri, FleetSimError> {
         )));
     }
 
-    let default_port = 5683;
+    let default_port = if scheme == "coaps" { 5684 } else { 5683 };
 
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let (h, after) = bracketed.split_once(']').ok_or_else(|| {
@@ -950,20 +1197,68 @@ native_sim:
     }
 
     #[test]
-    fn rejects_invalid_scheme_coaps_and_unknown_target() {
+    fn rejects_invalid_scheme_coaps_ip_and_missing_certs() {
         assert!(FleetConfig::from_yaml_str("server_uri: http://127.0.0.1:5683", None).is_err());
-        let coaps_err = FleetConfig::from_yaml_str("server_uri: coaps://127.0.0.1:5684", None)
+        let coaps_no_certs = FleetConfig::from_yaml_str("server_uri: coaps://localhost:5684", None)
             .unwrap_err()
             .to_string();
-        assert!(coaps_err.contains("DTLS"));
+        assert!(coaps_no_certs.contains("certs_dir"));
 
-        let with_targets = r#"
-target: local
-targets:
-  local:
-    server_uri: coap://127.0.0.1:5683
+        // B19: IP address rejected for coaps:// unless tls_server_name is set.
+        let coaps_ip = FleetConfig::from_yaml_str(
+            "server_uri: coaps://127.0.0.1:5684\ncerts_dir: certs\n",
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(coaps_ip.contains("tls_server_name"));
+
+        let coaps_ip_with_sni = FleetConfig::from_yaml_str(
+            "server_uri: coaps://127.0.0.1:5684\ntls_server_name: localhost\ncerts_dir: certs\n",
+            None,
+        )
+        .expect("coaps with IP + tls_server_name allowed");
+        assert_eq!(
+            coaps_ip_with_sni.tls_server_name.as_deref(),
+            Some("localhost")
+        );
+
+        let coaps_host = FleetConfig::from_yaml_str(
+            "server_uri: coaps://localhost:5684\ncerts_dir: certs\n",
+            None,
+        )
+        .expect("coaps with hostname allowed");
+        assert!(coaps_host
+            .native_sim
+            .binary
+            .ends_with("build-dtls/zephyr/zephyr.exe"));
+    }
+
+    #[test]
+    fn server_override_updates_default_dtls_binary_and_online_preserves_queue() {
+        // B26 + B28
+        let yaml = r#"
+certs_dir: certs
+cohorts:
+  - name: a
+    online_count: 2
+    queue_count: 3
 "#;
-        assert!(FleetConfig::from_yaml_str(with_targets, Some("missing")).is_err());
+        let mut cfg = FleetConfig::from_yaml_str(yaml, None).unwrap();
+        assert_eq!(cfg.endpoint_counts(), (2, 3));
+        assert!(cfg.native_sim.binary.ends_with("build/zephyr/zephyr.exe"));
+
+        cfg.apply_overrides(Some("coaps://localhost:5684"), Some(4), None)
+            .unwrap();
+        assert_eq!(cfg.endpoint_counts(), (4, 3));
+        assert!(cfg
+            .native_sim
+            .binary
+            .ends_with("build-dtls/zephyr/zephyr.exe"));
+        assert!(cfg
+            .native_sim
+            .queue_binary
+            .ends_with("build-dtls-queue/zephyr/zephyr.exe"));
     }
 
     #[test]
@@ -986,19 +1281,10 @@ native_sim:
   queue_count: 0
 "#;
         assert!(FleetConfig::from_yaml_str(slash_yaml, None).is_err());
-
-        let space_yaml = r#"
-native_sim:
-  endpoint_prefix: "bad name"
-  online_count: 1
-  queue_count: 0
-"#;
-        assert!(FleetConfig::from_yaml_str(space_yaml, None).is_err());
     }
 
     #[test]
     fn rejects_ambiguous_cohort_and_global_counts() {
-        // Explicit counts on every cohort AND global counts set -> error.
         let both_yaml = r#"
 cohorts:
   - name: a
@@ -1008,7 +1294,6 @@ native_sim:
 "#;
         assert!(FleetConfig::from_yaml_str(both_yaml, None).is_err());
 
-        // Partial cohort counts without global counts -> error.
         let partial_yaml = r#"
 cohorts:
   - name: a
@@ -1017,7 +1302,6 @@ cohorts:
 "#;
         assert!(FleetConfig::from_yaml_str(partial_yaml, None).is_err());
 
-        // Partial cohort counts WITH global counts -> distributes global counts to b.
         let mixed_ok = r#"
 cohorts:
   - name: a

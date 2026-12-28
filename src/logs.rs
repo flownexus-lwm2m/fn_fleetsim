@@ -21,20 +21,37 @@ pub struct LogRotationConfig {
     pub compress: bool,
 }
 
+/// Generate a unique run ID (`YYYYMMDD-HHMMSS`, with numeric suffix if collision).
+pub fn allocate_run_id(log_dir: &Path) -> String {
+    let base_name = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut candidate_name = base_name.clone();
+    let mut suffix = 1usize;
+    while log_dir.join(&candidate_name).exists() {
+        candidate_name = format!("{base_name}-{suffix}");
+        suffix += 1;
+    }
+    candidate_name
+}
+
 /// Create a timestamped per-run log directory `<log_dir>/<YYYYMMDD-HHMMSS>/`
 /// and atomically update `<log_dir>/latest` to point to it.
 pub fn create_run_log_dir(log_dir: &Path) -> Result<PathBuf, FleetSimError> {
+    let run_id = allocate_run_id(log_dir);
+    create_named_run_log_dir(log_dir, &run_id)
+}
+
+/// Create `<log_dir>/<run_id>/` and atomically update `<log_dir>/latest` to point to it.
+pub fn create_named_run_log_dir(log_dir: &Path, run_id: &str) -> Result<PathBuf, FleetSimError> {
     fs::create_dir_all(log_dir)?;
 
-    let base_name = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let mut candidate_name = base_name.clone();
+    let mut candidate_name = run_id.to_string();
     let mut suffix = 1usize;
     let run_dir = loop {
         let candidate = log_dir.join(&candidate_name);
         match fs::create_dir(&candidate) {
             Ok(()) => break candidate,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                candidate_name = format!("{base_name}-{suffix}");
+                candidate_name = format!("{run_id}-{suffix}");
                 suffix += 1;
             }
             Err(e) => return Err(e.into()),
@@ -43,6 +60,35 @@ pub fn create_run_log_dir(log_dir: &Path) -> Result<PathBuf, FleetSimError> {
 
     update_latest_symlink(log_dir, &candidate_name)?;
     Ok(run_dir)
+}
+
+/// Exclusive advisory lock on `<state_dir>/.fn_fleetsim.lock` (B25).
+/// Released automatically when dropped.
+pub struct StateDirLock {
+    _file: File,
+}
+
+impl StateDirLock {
+    pub fn acquire(state_dir: &Path) -> Result<Self, FleetSimError> {
+        use std::os::fd::AsRawFd;
+
+        fs::create_dir_all(state_dir)?;
+        let lock_path = state_dir.join(".fn_fleetsim.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(FleetSimError::Prerequisite(format!(
+                "state_dir '{}' is locked by another running fn_fleetsim instance",
+                state_dir.display()
+            )));
+        }
+        Ok(Self { _file: file })
+    }
 }
 
 #[cfg(unix)]
