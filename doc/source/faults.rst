@@ -3,11 +3,11 @@
 Fault Injection
 ===============
 
-``fn_fleetsim`` injects deterministic runner-layer and network-layer faults
-into a live fleet through the CLI, the Unix control socket, or declarative
-YAML recipes. Every fault transitions through ``planned``, ``applied``,
-``observed``, and ``cleared`` phases in ``<run_dir>/events.jsonl`` as ground
-truth.
+``fn_fleetsim`` injects deterministic runner-layer, network-layer, and
+firmware-layer faults into a live fleet through the CLI, the Unix control
+socket, or declarative YAML recipes. Every fault transitions through
+``planned``, ``applied``, ``observed``, and ``cleared`` phases in
+``<run_dir>/events.jsonl`` as ground truth.
 
 .. mgram:: diagrams/fault_lifecycle.mgram
    :caption: Fault lifecycle phases recorded in events.jsonl across runner, UDP proxy, and firmware fault layers
@@ -43,8 +43,9 @@ without restarting endpoints and without inspecting packet payloads.
 
 - **Scope (UDP only):** ``blackout``, ``packet_loss``, and ``latency`` affect
   LwM2M traffic over UDP only. HTTP and HTTPS Firmware Over-the-Air (FOTA)
-  downloads bypass the UDP proxy (download-layer faults are planned for
-  M2c-3). Network faults are rejected when ``udp_proxy`` is ``false``.
+  downloads bypass the UDP proxy; use ``fota_stall``, ``fota_corrupt``, or
+  ``fota_rollback`` for FOTA download and update faults. Network faults are
+  rejected when ``udp_proxy`` is ``false``.
 - **Plain CoAP and DTLS 1.2 + CID:** Because forwarding is payload-agnostic,
   network faults work identically for ``coap://`` and ``coaps://`` (including
   NAT rebinding tests via ``source_port_change`` with DTLS Connection ID).
@@ -104,6 +105,54 @@ Fault Catalog
        if set, to test DTLS CID and NAT rebinding. When ``interval_seconds``
        is omitted (one-shot), the fault auto-clears with
        ``reason: "completed"`` once all matched endpoints have rebound.
+   * - ``fota_stall`` / ``fota-stall``
+     - ``abort_after_ms`` (``0``–``3600000``, default ``0``; CLI
+       ``--abort-after-ms``)
+     - Stalls a FOTA HTTP(S) download mid-transfer after headers arrive. ``0``
+       stalls indefinitely until ``5/0/1`` or the fault is cleared; ``> 0``
+       aborts after ``abort_after_ms`` ms with ``5/0/5 = 4``
+       (``RESULT_CONNECTION_LOST``).
+   * - ``fota_corrupt`` / ``fota-corrupt``
+     - None
+     - Fails post-download FOTA integrity verification with ``5/0/3 = 0``
+       (Idle) and ``5/0/5 = 5`` (``RESULT_INTEGRITY_FAILED``).
+   * - ``fota_rollback`` / ``fota-rollback``
+     - None
+     - Performs a two-reboot rollback: boots into the new firmware version,
+       waits about 2 s after ``Registration complete``, reverts to the
+       previous version, and reports ``3/0/3`` = previous version with
+       ``5/0/5 = 8`` (``RESULT_UPDATE_FAILED``) after the second reboot.
+   * - ``coap_error`` / ``coap-error``
+     - ``code`` (``500``, ``501``, or ``503``; CLI ``--code``)
+     - Rejects server-initiated LwM2M writes and executes on ``3303/0/5700``,
+       ``3304/0/5700``, ``3/0/14``, ``5/0/1``, ``3/0/4``, and ``5/0/2`` via
+       pre-write validation without overwriting stored values or affecting
+       local ``sim telemetry`` (``5/0/0`` and ``3/0/5`` are not intercepted).
+       Upstream Zephyr maps ``-ENOTSUP`` (``501``) to CoAP ``5.01`` and other
+       negative errnos (``500``/``503``) to ``5.00``.
+
+Firmware Fault Reconciliation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``NativeSimBackend`` reconciles each live endpoint's active firmware faults
+concurrently via ``<prefix> fault ...`` shell commands whenever a fault
+activates, an endpoint joins or leaves a dynamic ``fw_versions`` selector, an
+endpoint restarts, or a fault clears:
+
+- **Incremental add:** When a new firmware fault is added and all previously
+  applied faults remain unchanged, the backend sends only the new
+  ``<prefix> fault ...`` command (no ``fault clear``).
+- **Clear and reapply:** When a fault is removed or modified, or when the
+  applied state is unknown after a shell error or timeout, the backend sends
+  ``<prefix> fault clear`` and re-applies all remaining active firmware
+  faults.
+- **Overlapping precedence and rollback attribution:** When multiple active
+  firmware faults of the same type target one endpoint, the last fault in
+  sorted fault-ID order wins for both execution and ``events.jsonl``
+  ``fault_id`` attribution. For ``fota_rollback``, the active ``fault_id`` is
+  latched across the first reboot so ``fota_rollback_triggered`` preserves
+  attribution even if the fault TTL expired or ``fw_versions`` no longer
+  matches.
 
 Validation Rules
 ~~~~~~~~~~~~~~~~
@@ -112,9 +161,10 @@ Unknown or misspelled fields in YAML configs, recipe files, and ``POST
 /faults`` JSON are rejected. Sensor ``path`` must match a supported telemetry
 resource (``3303/0/5700`` or ``3304/0/5700``, with no leading slash). All
 durations (``duration_seconds``, ``delay_seconds``, ``interval_seconds``) are
-bounded to ``0.0``–``31,536,000.0`` s (365 days), and ``delay_ms`` and
-``jitter_ms`` are bounded to ``0``–``300,000`` ms. Duplicate fault IDs are
-rejected during ``validate``.
+bounded to ``0.0``–``31,536,000.0`` s (365 days), ``delay_ms`` and
+``jitter_ms`` are bounded to ``0``–``300,000`` ms, ``abort_after_ms`` is
+bounded to ``0``–``3,600,000`` ms, and ``coap_error.code`` must be ``500``,
+``501``, or ``503``. Duplicate fault IDs are rejected during ``validate``.
 
 Selectors, Delay, and TTL
 -------------------------
@@ -178,6 +228,10 @@ Example live commands:
    $ fn_fleetsim fault add latency --delay-ms 250 --jitter-ms 50 --duration 2m
    $ fn_fleetsim fault add blackout --endpoint sim-02 --duration 30s
    $ fn_fleetsim fault add source-port-change --interval 30s --duration 2m
+   $ fn_fleetsim fault add fota-stall --abort-after-ms 5000 --endpoint sim-01
+   $ fn_fleetsim fault add fota-corrupt --cohort outdoor --duration 10m
+   $ fn_fleetsim fault add fota-rollback --endpoint sim-02 --duration 10m
+   $ fn_fleetsim fault add coap-error --code 501 --endpoint sim-01 --duration 1m
    $ fn_fleetsim fault list
    $ fn_fleetsim fault rm indoor-temp-drift
 
@@ -229,10 +283,12 @@ Control API and Ground-Truth Events
   ``GET /metrics`` exposes ``fn_fleetsim_faults_active``.
 - **``events.jsonl`` details:** ``observed`` records include modified
   telemetry samples (``fault_ids``, ``tick``, ``path``, ``original_value``,
-  ``sent_value``), skipped wakeups (``action: "missed_wakeup"``), and
-  ``source_port_change`` rebinds (``old_port``, ``new_port``); injected
-  ``crash_loop`` kills emit ``category: "crash"`` with ``injected: true`` and
-  ``fault_id``. ``cleared`` records include ``reason`` (``manual``,
-  ``expired``, ``completed``, ``selector_mismatch``, or ``shutdown``) and
-  per-endpoint ``dropped_packets`` and ``delayed_packets`` summaries when
-  non-empty.
+  ``sent_value``), skipped wakeups (``action: "missed_wakeup"``),
+  ``source_port_change`` rebinds (``old_port``, ``new_port``), and firmware
+  triggers (``action: "fota_fault_triggered"`` with ``kind``,
+  ``action: "fota_rollback_triggered"`` with ``from``/``to``, and
+  ``action: "coap_error_triggered"`` with ``code``); injected ``crash_loop``
+  kills emit ``category: "crash"`` with ``injected: true`` and ``fault_id``.
+  ``cleared`` records include ``reason`` (``manual``, ``expired``,
+  ``completed``, ``selector_mismatch``, or ``shutdown``) and per-endpoint
+  ``dropped_packets`` and ``delayed_packets`` summaries when non-empty.
