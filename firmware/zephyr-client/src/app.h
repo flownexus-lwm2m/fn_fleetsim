@@ -25,6 +25,9 @@ int fota_set_result(uint8_t result);
 int fota_report_state_result(uint8_t state, uint8_t result);
 void fota_on_registration_complete(void);
 
+struct lwm2m_ctx;
+
 int app_lwm2m_start(const char *endpoint, uint32_t rng_skip);
+int app_credentials_init(struct lwm2m_ctx *ctx);
 
 #endif /* FN_FLEETSIM_APP_H_ */

@@ -32,6 +32,24 @@ static struct sensor_obj sensors[] = {
 	{IPSO_OBJECT_HUMIDITY_SENSOR_ID, "%RH", 50.0, 0.0, 100.0},
 };
 
+static void telemetry_send_cb(enum lwm2m_send_status status)
+{
+	switch (status) {
+	case LWM2M_SEND_STATUS_SUCCESS:
+		LOG_INF("Telemetry send ack");
+		break;
+	case LWM2M_SEND_STATUS_FAILURE:
+		LOG_WRN("Telemetry send rejected");
+		break;
+	case LWM2M_SEND_STATUS_TIMEOUT:
+		LOG_WRN("Telemetry send timeout");
+		break;
+	default:
+		LOG_WRN("Telemetry send status=%d", status);
+		break;
+	}
+}
+
 int sensors_update_and_send(double temp, double humidity)
 {
 	struct lwm2m_ctx *ctx = lwm2m_rd_client_ctx();
@@ -55,7 +73,7 @@ int sensors_update_and_send(double temp, double humidity)
 		return -ENOTCONN;
 	}
 
-	return lwm2m_send_cb(ctx, paths, ARRAY_SIZE(paths), NULL);
+	return lwm2m_send_cb(ctx, paths, ARRAY_SIZE(paths), telemetry_send_cb);
 }
 
 int sensors_obj_init(void)

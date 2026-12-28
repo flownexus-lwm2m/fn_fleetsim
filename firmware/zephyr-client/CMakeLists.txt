@@ -11,3 +11,7 @@ target_sources(app PRIVATE
 	src/sensors.c
 	src/shell.c
 )
+
+target_sources_ifdef(CONFIG_LWM2M_DTLS_SUPPORT app PRIVATE
+	src/credentials.c
+)

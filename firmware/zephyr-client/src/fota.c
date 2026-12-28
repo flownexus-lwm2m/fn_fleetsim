@@ -17,6 +17,9 @@
 #include <zephyr/net/http/client.h>
 #include <zephyr/net/lwm2m.h>
 #include <zephyr/net/socket.h>
+#if defined(CONFIG_LWM2M_DTLS_SUPPORT)
+#include <zephyr/net/tls_credentials.h>
+#endif
 #if defined(CONFIG_ARCH_POSIX)
 #include <posix_board_if.h>
 #else
@@ -217,6 +220,8 @@ static void load_fota_state(void)
 		lwm2m_registry_unlock();
 		fota.pending_boot_result = (uint8_t)loaded_result;
 		LOG_INF("Loaded persisted FOTA update_result=%lu", loaded_result);
+		LOG_INF("FOTA update applied version=%s result=%lu",
+			device_get_firmware_version(), loaded_result);
 	}
 }
 
@@ -294,17 +299,22 @@ void fota_on_registration_complete(void)
 }
 
 static int parse_http_uri(const char *uri, char *host, size_t host_len,
-			  uint16_t *port, const char **path)
+			  uint16_t *port, const char **path, bool *tls)
 {
 	const char *p;
 	const char *slash;
 	const char *colon;
 	size_t hlen;
 
-	if (strncmp(uri, "http://", 7) != 0) {
+	if (strncmp(uri, "http://", 7) == 0) {
+		*tls = false;
+		p = uri + 7;
+	} else if (IS_ENABLED(CONFIG_LWM2M_DTLS_SUPPORT) && strncmp(uri, "https://", 8) == 0) {
+		*tls = true;
+		p = uri + 8;
+	} else {
 		return -EINVAL;
 	}
-	p = uri + 7;
 
 	slash = strchr(p, '/');
 	if (slash == NULL) {
@@ -325,7 +335,7 @@ static int parse_http_uri(const char *uri, char *host, size_t host_len,
 		*port = (uint16_t)parsed;
 		hlen = (size_t)(colon - p);
 	} else {
-		*port = 80;
+		*port = *tls ? 443 : 80;
 		hlen = (size_t)(slash - p);
 	}
 
@@ -372,8 +382,35 @@ static int http_response_cb(struct http_response *rsp, enum http_final_call fina
 	return 0;
 }
 
+static int open_fota_socket(const char *host, bool tls)
+{
+	int sock = zsock_socket(AF_INET, SOCK_STREAM, tls ? IPPROTO_TLS_1_2 : IPPROTO_TCP);
+
+	if (sock < 0 || !tls) {
+		return sock;
+	}
+#if defined(CONFIG_LWM2M_DTLS_SUPPORT)
+	sec_tag_t tags[] = {CONFIG_SIM_FOTA_TLS_TAG};
+	int verify = ZSOCK_TLS_PEER_VERIFY_REQUIRED;
+
+	if (zsock_setsockopt(sock, ZSOCK_SOL_TLS, ZSOCK_TLS_SEC_TAG_LIST, tags, sizeof(tags)) < 0 ||
+	    zsock_setsockopt(sock, ZSOCK_SOL_TLS, ZSOCK_TLS_HOSTNAME, host, strlen(host) + 1) < 0 ||
+	    zsock_setsockopt(sock, ZSOCK_SOL_TLS, ZSOCK_TLS_PEER_VERIFY, &verify,
+			     sizeof(verify)) < 0) {
+		int err = errno;
+
+		zsock_close(sock);
+		errno = err;
+		return -1;
+	}
+#else
+	ARG_UNUSED(host);
+#endif
+	return sock;
+}
+
 static int download_http_to_slot(struct download_ctx *ctx, uint8_t *recv_buf, size_t recv_buf_len,
-				 const char *host, uint16_t port, const char *path)
+				 const char *host, uint16_t port, const char *path, bool tls)
 {
 	char slot_path[FOTA_PATH_MAX_LEN];
 	struct sockaddr_in addr;
@@ -414,7 +451,7 @@ static int download_http_to_slot(struct download_ctx *ctx, uint8_t *recv_buf, si
 		zsock_freeaddrinfo(res);
 	}
 
-	sock = zsock_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	sock = open_fota_socket(host, tls);
 	if (sock < 0) {
 		ret = -errno;
 		goto out_close;
@@ -541,6 +578,7 @@ static void download_work_handler(struct k_work *work)
 	char host[128];
 	uint16_t port = 0;
 	const char *path = NULL;
+	bool tls = false;
 	uint8_t hdr[FOTA_HEADER_PEEK_LEN];
 	size_t hdr_len = 0;
 	uint32_t my_gen;
@@ -558,43 +596,48 @@ static void download_work_handler(struct k_work *work)
 	memcpy(fota.work_uri, fota.pending_uri, sizeof(fota.work_uri));
 	k_mutex_unlock(&uri_mutex);
 
-	if (parse_http_uri(fota.work_uri, host, sizeof(host), &port, &path) < 0) {
-		LOG_ERR("Invalid FOTA URI: %s", fota.work_uri);
+	if (parse_http_uri(fota.work_uri, host, sizeof(host), &port, &path, &tls) < 0) {
+		LOG_ERR("FOTA download failed uri=%s result=%u", fota.work_uri, RESULT_INVALID_URI);
 		fota_report_state_result(STATE_IDLE, RESULT_INVALID_URI);
 		return;
 	}
 
+	LOG_INF("FOTA download started uri=%s", fota.work_uri);
 	fota_report_state_result(STATE_DOWNLOADING, RESULT_DEFAULT);
 
 	ret = download_http_to_slot(&fota.dl, fota.recv_buf, sizeof(fota.recv_buf), host, port,
-				    path);
+				    path, tls);
 	if (fota.dl.cancelled || download_is_aborted(my_gen)) {
 		LOG_INF("FOTA download aborted");
 		return;
 	}
 	if (ret < 0 || !fota.dl.completed) {
-		LOG_ERR("FOTA HTTP download failed (ret=%d completed=%d)", ret, fota.dl.completed);
+		LOG_ERR("FOTA download failed uri=%s result=%u", fota.work_uri,
+			RESULT_CONNECTION_LOST);
 		fota_report_state_result(STATE_IDLE, RESULT_CONNECTION_LOST);
 		return;
 	}
 	if (fota.dl.http_status != 200) {
-		LOG_ERR("FOTA HTTP status %d", fota.dl.http_status);
+		LOG_ERR("FOTA download failed uri=%s result=%u", fota.work_uri,
+			RESULT_UPDATE_FAILED);
 		fota_report_state_result(STATE_IDLE, RESULT_UPDATE_FAILED);
 		return;
 	}
 	if (fota.dl.io_err != 0) {
-		LOG_ERR("FOTA slot write failed (%d)", fota.dl.io_err);
+		LOG_ERR("FOTA download failed uri=%s result=%u", fota.work_uri, RESULT_NO_STORAGE);
 		fota_report_state_result(STATE_IDLE, RESULT_NO_STORAGE);
 		return;
 	}
 	if (fota.dl.payload_len == 0) {
-		LOG_ERR("FOTA downloaded empty payload");
+		LOG_ERR("FOTA download failed uri=%s result=%u", fota.work_uri,
+			RESULT_INTEGRITY_FAILED);
 		fota_report_state_result(STATE_IDLE, RESULT_INTEGRITY_FAILED);
 		return;
 	}
 	if (inspect_slot_header(hdr, sizeof(hdr), &hdr_len) == 0 &&
 	    slot_starts_with(hdr, hdr_len, "CORRUPT")) {
-		LOG_ERR("FOTA integrity check failed");
+		LOG_ERR("FOTA download failed uri=%s result=%u", fota.work_uri,
+			RESULT_INTEGRITY_FAILED);
 		fota_report_state_result(STATE_IDLE, RESULT_INTEGRITY_FAILED);
 		return;
 	}
@@ -604,8 +647,7 @@ static void download_work_handler(struct k_work *work)
 		return;
 	}
 
-	LOG_INF("FOTA download complete (%zu bytes written to %s/%s)",
-		fota.dl.payload_len, get_state_dir(), FOTA_SLOT_FILENAME);
+	LOG_INF("FOTA download complete uri=%s bytes=%zu", fota.work_uri, fota.dl.payload_len);
 	fota_set_state(STATE_DOWNLOADED);
 }
 
@@ -638,8 +680,10 @@ static void updating_work_handler(struct k_work *work)
 		}
 	}
 
+	const char *old_ver = device_get_firmware_version();
+
 	if (next_ver[0] == '\0') {
-		bump_version(device_get_firmware_version(), next_ver, sizeof(next_ver));
+		bump_version(old_ver, next_ver, sizeof(next_ver));
 	}
 
 	ret = save_fota_state(next_ver, RESULT_SUCCESS);
@@ -649,8 +693,7 @@ static void updating_work_handler(struct k_work *work)
 		return;
 	}
 
-	LOG_INF("FOTA applying version %s", next_ver);
-	LOG_INF("FOTA reboot requested");
+	LOG_INF("FOTA reboot requested old=%s new=%s", old_ver, next_ver);
 	LOG_PANIC();
 	fflush(stdout);
 	k_msleep(100);

@@ -12,6 +12,7 @@ config SIM_ENDPOINT_ID
 
 config SIM_SERVER_URI
 	string "Default LwM2M server URI"
+	default "coaps://localhost:5684" if LWM2M_DTLS_SUPPORT
 	default "coap://127.0.0.1:5683"
 	help
 	  Initial Security object server URI (0/0/0). "sim start" can
@@ -36,5 +37,17 @@ config SIM_FOTA_SEND_REPORT
 	help
 	  Push 5/0/3 and 5/0/5 with LwM2M Send on state/result changes.
 	  When disabled, the server receives them only via Read/Observe.
+
+if LWM2M_DTLS_SUPPORT
+
+config SIM_TLS_TAG
+	int "TLS security tag for the LwM2M DTLS session"
+	default 1
+
+config SIM_FOTA_TLS_TAG
+	int "TLS security tag for HTTPS/mTLS firmware downloads"
+	default 2
+
+endif
 
 source "Kconfig.zephyr"
