@@ -881,32 +881,37 @@ static int package_write_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_
 	return 0;
 }
 
-static int package_uri_validate_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_inst_id,
-				   uint8_t *data, uint16_t data_len, bool last_block,
-				   size_t total_size, size_t offset)
+static void *package_uri_pre_write_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_inst_id,
+				      size_t *data_len)
 {
+	void *package_uri = NULL;
+
 	ARG_UNUSED(obj_inst_id);
 	ARG_UNUSED(res_id);
 	ARG_UNUSED(res_inst_id);
-	ARG_UNUSED(data);
-	ARG_UNUSED(data_len);
-	ARG_UNUSED(last_block);
-	ARG_UNUSED(total_size);
-	ARG_UNUSED(offset);
 
-	return sim_fault_check_coap_error();
+	(void)lwm2m_get_res_buf(&LWM2M_OBJ(LWM2M_OBJECT_FIRMWARE_ID, 0, 1), &package_uri, NULL,
+				NULL, NULL);
+	return sim_fault_divert_write(package_uri, data_len);
 }
 
 static int package_uri_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_inst_id,
 			  uint8_t *data, uint16_t data_len, bool last_block, size_t total_size,
 			  size_t offset)
 {
+	int ferr;
+
 	ARG_UNUSED(obj_inst_id);
 	ARG_UNUSED(res_id);
 	ARG_UNUSED(res_inst_id);
 	ARG_UNUSED(last_block);
 	ARG_UNUSED(total_size);
 	ARG_UNUSED(offset);
+
+	ferr = sim_fault_check_diverted_write(data);
+	if (ferr < 0) {
+		return ferr;
+	}
 
 	LOG_INF("write 5/0/1=%.*s", data_len, (char *)data);
 	if (data_len == 0 || data[0] == '\0') {
@@ -979,8 +984,8 @@ int fota_obj_init(void)
 	load_fota_state();
 	lwm2m_firmware_set_write_cb(package_write_cb);
 	lwm2m_firmware_set_update_cb(update_cb);
-	(void)lwm2m_register_validate_callback(&LWM2M_OBJ(LWM2M_OBJECT_FIRMWARE_ID, 0, 1),
-					       package_uri_validate_cb);
+	(void)lwm2m_register_pre_write_callback(&LWM2M_OBJ(LWM2M_OBJECT_FIRMWARE_ID, 0, 1),
+						package_uri_pre_write_cb);
 	return lwm2m_register_post_write_callback(&LWM2M_OBJ(LWM2M_OBJECT_FIRMWARE_ID, 0, 1),
 						  package_uri_cb);
 }

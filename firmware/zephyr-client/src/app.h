@@ -8,6 +8,7 @@
 #define FN_FLEETSIM_APP_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define SIM_FW_VER_MAX_LEN 64
@@ -43,6 +44,8 @@ int sim_fault_set_coap_error(uint16_t code);
 void sim_fault_clear_all(void);
 void sim_fault_get_state(struct sim_fault_state *out);
 int sim_fault_check_coap_error(void);
+void *sim_fault_divert_write(void *stored, size_t *data_len);
+int sim_fault_check_diverted_write(const uint8_t *data);
 
 int app_lwm2m_start(const char *endpoint, uint32_t rng_skip);
 int app_credentials_init(struct lwm2m_ctx *ctx);

@@ -9,13 +9,10 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/net/lwm2m.h>
-#include <zephyr/sys/atomic.h>
 
 #include "app.h"
 
 LOG_MODULE_REGISTER(sim_sensors, LOG_LEVEL_INF);
-
-static atomic_t local_sensor_write = ATOMIC_INIT(0);
 
 #define SENSOR_VALUE_RID 5700
 #define MIN_RANGE_RID 5603
@@ -62,14 +59,12 @@ int sensors_update_and_send(double temp, double humidity)
 	};
 	int ret;
 
-	atomic_inc(&local_sensor_write);
 	lwm2m_registry_lock();
 	ret = lwm2m_set_f64(&paths[0], temp);
 	if (ret == 0) {
 		ret = lwm2m_set_f64(&paths[1], humidity);
 	}
 	lwm2m_registry_unlock();
-	atomic_dec(&local_sensor_write);
 
 	if (ret < 0) {
 		return ret;
@@ -79,25 +74,6 @@ int sensors_update_and_send(double temp, double humidity)
 	}
 
 	return lwm2m_send_cb(ctx, paths, ARRAY_SIZE(paths), telemetry_send_cb);
-}
-
-static int sensor_validate_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_inst_id,
-			      uint8_t *data, uint16_t data_len, bool last_block, size_t total_size,
-			      size_t offset)
-{
-	ARG_UNUSED(obj_inst_id);
-	ARG_UNUSED(res_id);
-	ARG_UNUSED(res_inst_id);
-	ARG_UNUSED(data);
-	ARG_UNUSED(data_len);
-	ARG_UNUSED(last_block);
-	ARG_UNUSED(total_size);
-	ARG_UNUSED(offset);
-
-	if (atomic_get(&local_sensor_write) > 0) {
-		return 0;
-	}
-	return sim_fault_check_coap_error();
 }
 
 int sensors_obj_init(void)
@@ -116,8 +92,6 @@ int sensors_obj_init(void)
 		lwm2m_set_f64(&LWM2M_OBJ(s->obj_id, 0, MIN_RANGE_RID), s->min_range);
 		lwm2m_set_f64(&LWM2M_OBJ(s->obj_id, 0, MAX_RANGE_RID), s->max_range);
 		lwm2m_set_f64(&LWM2M_OBJ(s->obj_id, 0, SENSOR_VALUE_RID), s->initial);
-		(void)lwm2m_register_validate_callback(&LWM2M_OBJ(s->obj_id, 0, SENSOR_VALUE_RID),
-						       sensor_validate_cb);
 	}
 
 	return 0;

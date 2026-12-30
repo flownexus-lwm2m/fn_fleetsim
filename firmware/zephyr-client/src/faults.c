@@ -15,6 +15,8 @@ LOG_MODULE_REGISTER(sim_faults, LOG_LEVEL_INF);
 
 static K_MUTEX_DEFINE(fault_mutex);
 static struct sim_fault_state fault_state;
+/* Takes the value of a rejected write, so that the stored value does not change */
+static uint8_t rejected_write[256];
 
 void sim_fault_set_fota_stall(uint32_t abort_after_ms)
 {
@@ -94,4 +96,30 @@ int sim_fault_check_coap_error(void)
 		return -EBUSY;
 	}
 	return 0;
+}
+
+void *sim_fault_divert_write(void *stored, size_t *data_len)
+{
+	bool reject;
+
+	k_mutex_lock(&fault_mutex, K_FOREVER);
+	reject = fault_state.coap_error_code != 0U;
+	k_mutex_unlock(&fault_mutex);
+
+	if (!reject) {
+		return stored;
+	}
+	*data_len = sizeof(rejected_write);
+	return rejected_write;
+}
+
+int sim_fault_check_diverted_write(const uint8_t *data)
+{
+	int ret;
+
+	if (data != rejected_write) {
+		return 0;
+	}
+	ret = sim_fault_check_coap_error();
+	return ret < 0 ? ret : -EIO;
 }

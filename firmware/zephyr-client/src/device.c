@@ -89,32 +89,45 @@ static int factory_default_cb(uint16_t obj_inst_id, uint8_t *args, uint16_t args
 	return 0;
 }
 
-static int utc_offset_validate_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_inst_id,
-				  uint8_t *data, uint16_t data_len, bool last_block,
-				  size_t total_size, size_t offset)
+static void *utc_offset_pre_write_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_inst_id,
+				     size_t *data_len)
 {
 	ARG_UNUSED(obj_inst_id);
 	ARG_UNUSED(res_id);
 	ARG_UNUSED(res_inst_id);
-	ARG_UNUSED(data);
-	ARG_UNUSED(data_len);
-	ARG_UNUSED(last_block);
-	ARG_UNUSED(total_size);
-	ARG_UNUSED(offset);
 
-	return sim_fault_check_coap_error();
+	return sim_fault_divert_write(utc_offset, data_len);
+}
+
+/* The engine also records the length of a rejected write */
+static void *utc_offset_read_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_inst_id,
+				size_t *data_len)
+{
+	ARG_UNUSED(obj_inst_id);
+	ARG_UNUSED(res_id);
+	ARG_UNUSED(res_inst_id);
+
+	*data_len = strlen(utc_offset) + 1;
+	return utc_offset;
 }
 
 static int utc_offset_cb(uint16_t obj_inst_id, uint16_t res_id, uint16_t res_inst_id,
 			 uint8_t *data, uint16_t data_len, bool last_block, size_t total_size,
 			 size_t offset)
 {
+	int ferr;
+
 	ARG_UNUSED(obj_inst_id);
 	ARG_UNUSED(res_id);
 	ARG_UNUSED(res_inst_id);
 	ARG_UNUSED(last_block);
 	ARG_UNUSED(total_size);
 	ARG_UNUSED(offset);
+
+	ferr = sim_fault_check_diverted_write(data);
+	if (ferr < 0) {
+		return ferr;
+	}
 
 	LOG_INF("write 3/0/14=%.*s", data_len, (char *)data);
 	return 0;
@@ -204,6 +217,7 @@ int device_obj_init(void)
 			  strlen(firmware_ver) + 1, 0);
 	lwm2m_set_res_buf(&LWM2M_OBJ(3, 0, 14), utc_offset, sizeof(utc_offset),
 			  strlen(utc_offset) + 1, 0);
-	(void)lwm2m_register_validate_callback(&LWM2M_OBJ(3, 0, 14), utc_offset_validate_cb);
+	(void)lwm2m_register_pre_write_callback(&LWM2M_OBJ(3, 0, 14), utc_offset_pre_write_cb);
+	(void)lwm2m_register_read_callback(&LWM2M_OBJ(3, 0, 14), utc_offset_read_cb);
 	return lwm2m_register_post_write_callback(&LWM2M_OBJ(3, 0, 14), utc_offset_cb);
 }

@@ -124,12 +124,15 @@ Fault Catalog
        ``5/0/5 = 8`` (``RESULT_UPDATE_FAILED``) after the second reboot.
    * - ``coap_error`` / ``coap-error``
      - ``code`` (``500``, ``501``, or ``503``; CLI ``--code``)
-     - Rejects server-initiated LwM2M writes and executes on ``3303/0/5700``,
-       ``3304/0/5700``, ``3/0/14``, ``5/0/1``, ``3/0/4``, and ``5/0/2`` via
-       pre-write validation without overwriting stored values or affecting
-       local ``sim telemetry`` (``5/0/0`` and ``3/0/5`` are not intercepted).
-       Upstream Zephyr maps ``-ENOTSUP`` (``501``) to CoAP ``5.01`` and other
-       negative errnos (``500``/``503``) to ``5.00``.
+     - Rejects LwM2M writes to ``3/0/14`` and ``5/0/1`` and executes of
+       ``3/0/4``. A rejected write does not change the stored value or start a
+       download, but Zephyr still notifies observers of the resource. ``501``
+       returns CoAP ``5.01``; ``500`` and ``503`` return ``5.00``, because
+       Zephyr has no mapping to ``5.03``. An execute of ``5/0/2`` returns
+       ``2.04``, but the update fails (``5/0/5 = 8``).
+       Writes to ``5/0/0`` and executes of ``3/0/5`` are not intercepted. The
+       sensor values ``3303/0/5700`` and ``3304/0/5700`` are read-only, so
+       writes to them always return ``4.05``.
 
 Firmware Fault Reconciliation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
