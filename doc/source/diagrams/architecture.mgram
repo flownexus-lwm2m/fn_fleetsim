@@ -1,26 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
-component
-size medium
+component horizontal
+size large
 
-block op row=0 ref=configuration : Operator | CLI / YAML
+block op ref=configuration : Operator | CLI / YAML
 
-node sim row=1 : fn_fleetsim {
-  component cli col=0 row=0 ref=configuration : CLI | run / control
-  component api col=1 row=0 ref=configuration : Control API | TCP / Unix
-  component core col=0 row=1 ref=architecture : Fleet Runner | Telemetry & churn
+node sim : fn_fleetsim {
+  component cli col=0 row=0 ref=configuration : CLI & API | TCP / Unix
+  component core col=1 row=0 ref=architecture : Fleet Runner | Telemetry & faults
   component logs col=1 row=1 ref=configuration : Logs | gzip + JSONL
-  component native col=0 row=2 highlight ref=architecture : NativeSim | DeviceBackend
+  component native col=2 row=0 highlight ref=architecture : NativeSim | Zephyr clients
+  component proxy col=2 row=1 ref=faults : UDP Fault Proxy | Loss, delay, CID
 }
 
-component proxy row=2 ref=faults : UDP Fault Proxy | Loss, delay, CID
-block srv row=3 : LwM2M Server | CoAP / DTLS
+block srv : LwM2M Server | CoAP / DTLS
 
-uses op -> cli : CLI
-uses op -> api : HTTP
+uses op -> cli : control
 uses cli -> core
-uses api -> core
+uses core -> logs : logs
 uses core -> native : shell
-uses native.e -> logs.s : logs
 link native -> proxy : UDP
 link proxy -> srv : CoAP / DTLS
