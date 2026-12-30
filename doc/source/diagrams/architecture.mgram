@@ -11,7 +11,6 @@ node sim row=1 : fn_fleetsim {
   component core col=0 row=1 ref=architecture : Fleet Runner | Telemetry & churn
   component logs col=1 row=1 ref=configuration : Logs | gzip + JSONL
   component native col=0 row=2 highlight ref=architecture : NativeSim | DeviceBackend
-  component light col=1 row=2 ref=architecture : Lightweight | DeviceBackend (M3)
 }
 
 component proxy row=2 ref=faults : UDP Fault Proxy | Loss, delay, CID
@@ -22,8 +21,6 @@ uses op -> api : HTTP
 uses cli -> core
 uses api -> core
 uses core -> native : shell
-uses core -> light : async
 uses native.e -> logs.s : logs
 link native -> proxy : UDP
-link light -> proxy : UDP
 link proxy -> srv : CoAP / DTLS
