@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <zephyr/kernel.h>
@@ -28,6 +29,8 @@ LOG_MODULE_REGISTER(sim_device, LOG_LEVEL_INF);
 #define MANUFACTURER "fn_fleetsim"
 #define MODEL_NUMBER "FleetSim Client"
 #define HARDWARE_VER "1.0.0"
+#define MODEL_NUMBER_ENV "FN_FLEETSIM_MODEL_NUMBER"
+#define HW_VERSION_ENV "FN_FLEETSIM_HW_VERSION"
 
 static uint8_t bat_level = 95;
 static uint8_t bat_status = LWM2M_DEVICE_BATTERY_STATUS_CHARGING;
@@ -36,6 +39,8 @@ static int pwr_mv = 5000;
 static int pwr_ma = 900;
 static int mem_free = 15;
 static int mem_total = 25;
+static char model_number[64] = MODEL_NUMBER;
+static char hardware_ver[32] = HARDWARE_VER;
 static char serial_num[32] = "000000001";
 static char utc_offset[16] = "+00:00";
 static char firmware_ver[SIM_FW_VER_MAX_LEN] = CONFIG_SIM_FIRMWARE_VERSION;
@@ -161,12 +166,22 @@ int device_set_serial_from_endpoint(const char *endpoint)
 
 int device_obj_init(void)
 {
+	const char *env_model = getenv(MODEL_NUMBER_ENV);
+	const char *env_hw = getenv(HW_VERSION_ENV);
+
+	if (env_model != NULL && env_model[0] != '\0') {
+		snprintf(model_number, sizeof(model_number), "%s", env_model);
+	}
+	if (env_hw != NULL && env_hw[0] != '\0') {
+		snprintf(hardware_ver, sizeof(hardware_ver), "%s", env_hw);
+	}
+
 	set_ro_string(&LWM2M_OBJ(3, 0, 0), MANUFACTURER, sizeof(MANUFACTURER));
-	set_ro_string(&LWM2M_OBJ(3, 0, 1), MODEL_NUMBER, sizeof(MODEL_NUMBER));
+	set_ro_string(&LWM2M_OBJ(3, 0, 1), model_number, strlen(model_number) + 1);
 	lwm2m_set_res_buf(&LWM2M_OBJ(3, 0, 2), serial_num, sizeof(serial_num),
 			  strlen(serial_num) + 1, 0);
 	set_ro_string(&LWM2M_OBJ(3, 0, 17), CONFIG_BOARD, sizeof(CONFIG_BOARD));
-	set_ro_string(&LWM2M_OBJ(3, 0, 18), HARDWARE_VER, sizeof(HARDWARE_VER));
+	set_ro_string(&LWM2M_OBJ(3, 0, 18), hardware_ver, strlen(hardware_ver) + 1);
 
 	lwm2m_register_exec_callback(&LWM2M_OBJ(3, 0, 4), reboot_cb);
 	lwm2m_register_exec_callback(&LWM2M_OBJ(3, 0, 5), factory_default_cb);
