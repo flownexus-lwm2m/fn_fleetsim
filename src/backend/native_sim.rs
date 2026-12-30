@@ -875,6 +875,12 @@ async fn spawn_and_start_instance(
     if let Some(tls_name) = node.tls_server_name.lock().ok().and_then(|g| g.clone()) {
         cmd.env("FN_FLEETSIM_TLS_SERVER_NAME", tls_name);
     }
+    if let Some(ref model) = node.spec.model_number {
+        cmd.env("FN_FLEETSIM_MODEL_NUMBER", model);
+    }
+    if let Some(ref hw) = node.spec.hw_version {
+        cmd.env("FN_FLEETSIM_HW_VERSION", hw);
+    }
 
     unsafe {
         cmd.pre_exec(|| {

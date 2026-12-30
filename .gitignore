@@ -5,8 +5,10 @@
 build*/
 twister-out*/
 
-# Runtime logs and state
+# Runtime logs, state, and generated local certificates
 logs/
+/state/
+/certs/
 .fn_fleetsim/
 
 # Python / docs

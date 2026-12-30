@@ -201,6 +201,8 @@ pub struct FaultSpec {
     pub selector: FaultSelector,
     pub delay_seconds: Option<f64>,
     pub duration_seconds: Option<f64>,
+    pub start_tick: Option<u64>,
+    pub duration_ticks: Option<u64>,
     pub allow_empty: bool,
 }
 
@@ -242,6 +244,10 @@ struct RawFaultSpec {
     #[serde(default)]
     duration_seconds: Option<f64>,
     #[serde(default)]
+    start_tick: Option<u64>,
+    #[serde(default)]
+    duration_ticks: Option<u64>,
+    #[serde(default)]
     allow_empty: bool,
 }
 
@@ -256,6 +262,10 @@ struct SerFaultSpec<'a> {
     delay_seconds: &'a Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_seconds: &'a Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_tick: &'a Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ticks: &'a Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     allow_empty: bool,
 }
@@ -268,6 +278,8 @@ impl Serialize for FaultSpec {
             selector: &self.selector,
             delay_seconds: &self.delay_seconds,
             duration_seconds: &self.duration_seconds,
+            start_tick: &self.start_tick,
+            duration_ticks: &self.duration_ticks,
             allow_empty: self.allow_empty,
         }
         .serialize(serializer)
@@ -576,6 +588,8 @@ impl<'de> Deserialize<'de> for FaultSpec {
             selector: raw.selector,
             delay_seconds: raw.delay_seconds,
             duration_seconds: raw.duration_seconds,
+            start_tick: raw.start_tick,
+            duration_ticks: raw.duration_ticks,
             allow_empty: raw.allow_empty,
         })
     }
@@ -741,6 +755,21 @@ impl FaultSpec {
         if let Some(dur) = self.duration_seconds {
             validate_bounded_seconds(dur, "fault duration_seconds", false)?;
         }
+        if self.start_tick.is_some() && self.delay_seconds.is_some() {
+            return Err(FleetSimError::Config(
+                "cannot specify both start_tick and delay_seconds on a fault".into(),
+            ));
+        }
+        if self.duration_ticks.is_some() && self.duration_seconds.is_some() {
+            return Err(FleetSimError::Config(
+                "cannot specify both duration_ticks and duration_seconds on a fault".into(),
+            ));
+        }
+        if self.duration_ticks == Some(0) {
+            return Err(FleetSimError::Config(
+                "fault duration_ticks must be >= 1".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -789,6 +818,10 @@ pub struct FaultSummary {
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_tick: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_tick: Option<u64>,
 }
 
 struct FaultEntry {
@@ -800,6 +833,8 @@ struct FaultEntry {
     activate_at: Instant,
     expires_at: Option<Instant>,
     expires_at_utc: Option<String>,
+    activate_at_tick: Option<u64>,
+    expires_at_tick: Option<u64>,
     drift_ticks: HashMap<String, u64>,
     latched_values: HashMap<String, f64>,
     last_crash_at: HashMap<String, Instant>,
@@ -818,6 +853,8 @@ impl FaultEntry {
             active: self.active,
             created_at: self.created_at.to_rfc3339_opts(SecondsFormat::Millis, true),
             expires_at: self.expires_at_utc.clone(),
+            start_tick: self.activate_at_tick,
+            expires_at_tick: self.expires_at_tick,
         }
     }
 }
@@ -825,6 +862,7 @@ impl FaultEntry {
 struct FaultEngineState {
     seed: u64,
     next_id: u64,
+    current_tick: u64,
     event_log: EventLog,
     entries: BTreeMap<String, FaultEntry>,
 }
@@ -841,10 +879,24 @@ impl FaultEngine {
             inner: Arc::new(Mutex::new(FaultEngineState {
                 seed,
                 next_id: 1,
+                current_tick: 0,
                 event_log,
                 entries: BTreeMap::new(),
             })),
         }
+    }
+
+    /// Advance the monotonic fleet tick counter and evaluate tick-scheduled fault lifecycle.
+    pub fn advance_tick(&self, tick: u64) {
+        {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            if tick > guard.current_tick {
+                guard.current_tick = tick;
+            }
+        }
+        self.tick_lifecycle();
     }
 
     /// Register and schedule (or immediately activate) a single fault.
@@ -917,22 +969,48 @@ impl FaultEngine {
             let activate_at = now_inst.checked_add(delay).ok_or_else(|| {
                 FleetSimError::Config(format!("delay_seconds '{delay_secs}' overflows clock"))
             })?;
-            let active_immediately = delay.is_zero();
+            let activate_at_tick = spec.start_tick;
+            if let Some(st) = activate_at_tick {
+                if st < guard.current_tick {
+                    return Err(FleetSimError::Config(format!(
+                        "fault '{id}' start_tick {st} is in the past (current fleet tick is {})",
+                        guard.current_tick
+                    )));
+                }
+            }
+            let active_immediately = match activate_at_tick {
+                Some(st) => guard.current_tick >= st,
+                None => delay.is_zero(),
+            };
+            let expires_at_tick = spec.duration_ticks.and_then(|dt| {
+                if activate_at_tick.is_some() || active_immediately {
+                    let base_tick = activate_at_tick.unwrap_or(guard.current_tick);
+                    Some(base_tick.saturating_add(dt))
+                } else {
+                    // Deferred until delay_seconds elapses and the fault activates.
+                    None
+                }
+            });
 
             let (expires_at, expires_at_utc) = match spec.duration_seconds {
                 Some(dur_secs) => {
                     let d = Duration::try_from_secs_f64(dur_secs).map_err(|_| {
                         FleetSimError::Config(format!("invalid duration_seconds '{dur_secs}'"))
                     })?;
-                    let exp_inst = activate_at.checked_add(d).ok_or_else(|| {
-                        FleetSimError::Config(format!(
-                            "duration_seconds '{dur_secs}' overflows clock"
-                        ))
-                    })?;
-                    let total_ms = ((delay_secs + dur_secs) * 1000.0).round() as i64;
-                    let exp_utc = (now_utc + ChronoDuration::milliseconds(total_ms))
-                        .to_rfc3339_opts(SecondsFormat::Millis, true);
-                    (Some(exp_inst), Some(exp_utc))
+                    if activate_at_tick.is_some() && !active_immediately {
+                        // Deferred until start_tick is reached and the fault activates.
+                        (None, None)
+                    } else {
+                        let exp_inst = activate_at.checked_add(d).ok_or_else(|| {
+                            FleetSimError::Config(format!(
+                                "duration_seconds '{dur_secs}' overflows clock"
+                            ))
+                        })?;
+                        let total_ms = ((delay_secs + dur_secs) * 1000.0).round() as i64;
+                        let exp_utc = (now_utc + ChronoDuration::milliseconds(total_ms))
+                            .to_rfc3339_opts(SecondsFormat::Millis, true);
+                        (Some(exp_inst), Some(exp_utc))
+                    }
                 }
                 None => (None, None),
             };
@@ -945,6 +1023,8 @@ impl FaultEngine {
                 activate_at,
                 expires_at,
                 expires_at_utc,
+                activate_at_tick,
+                expires_at_tick,
             ));
         }
 
@@ -952,8 +1032,17 @@ impl FaultEngine {
         guard.next_id = temp_next_id;
         let mut summaries = Vec::with_capacity(prepared.len());
 
-        for (id, spec, matched, active_immediately, activate_at, expires_at, expires_at_utc) in
-            prepared
+        for (
+            id,
+            spec,
+            matched,
+            active_immediately,
+            activate_at,
+            expires_at,
+            expires_at_utc,
+            activate_at_tick,
+            expires_at_tick,
+        ) in prepared
         {
             guard.event_log.record(
                 None,
@@ -965,6 +1054,8 @@ impl FaultEngine {
                     "selector": spec.selector,
                     "delay_seconds": spec.delay_seconds,
                     "duration_seconds": spec.duration_seconds,
+                    "start_tick": spec.start_tick,
+                    "duration_ticks": spec.duration_ticks,
                     "matched_endpoints": matched,
                 }),
             );
@@ -991,6 +1082,8 @@ impl FaultEngine {
                 activate_at,
                 expires_at,
                 expires_at_utc,
+                activate_at_tick,
+                expires_at_tick,
                 drift_ticks: HashMap::new(),
                 latched_values: HashMap::new(),
                 last_crash_at: HashMap::new(),
@@ -1073,20 +1166,47 @@ impl FaultEngine {
             return;
         };
         let now = Instant::now();
+        let now_utc = Utc::now();
+        let current_tick = guard.current_tick;
         let mut to_activate = Vec::new();
         let mut to_expire = Vec::new();
 
         for (id, entry) in &mut guard.entries {
-            if !entry.active && entry.activate_at <= now {
+            let should_activate = match entry.activate_at_tick {
+                Some(st) => current_tick >= st,
+                None => entry.activate_at <= now,
+            };
+            if !entry.active && should_activate {
                 entry.active = true;
+                if entry.expires_at.is_none() {
+                    if let Some(dur_secs) = entry.spec.duration_seconds {
+                        if let Ok(d) = Duration::try_from_secs_f64(dur_secs) {
+                            entry.expires_at = now.checked_add(d);
+                            let dur_ms = (dur_secs * 1000.0).round() as i64;
+                            entry.expires_at_utc = Some(
+                                (now_utc + ChronoDuration::milliseconds(dur_ms))
+                                    .to_rfc3339_opts(SecondsFormat::Millis, true),
+                            );
+                        }
+                    }
+                }
+                if entry.expires_at_tick.is_none() {
+                    if let Some(dt) = entry.spec.duration_ticks {
+                        entry.expires_at_tick = Some(current_tick.saturating_add(dt));
+                    }
+                }
                 to_activate.push((
                     id.clone(),
                     entry.spec.kind.clone(),
                     entry.matched_endpoints.iter().cloned().collect::<Vec<_>>(),
                 ));
             }
-            if let Some(exp) = entry.expires_at {
-                if exp <= now {
+            if entry.active {
+                let expired_by_time = entry.expires_at.is_some_and(|exp| exp <= now);
+                let expired_by_tick = entry
+                    .expires_at_tick
+                    .is_some_and(|exp_tick| current_tick >= exp_tick);
+                if expired_by_time || expired_by_tick {
                     to_expire.push((id.clone(), entry.spec.kind.clone()));
                 }
             }
@@ -1668,6 +1788,8 @@ mod tests {
             selector: FaultSelector::default(),
             delay_seconds: None,
             duration_seconds: Some(1e19),
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: true,
         };
         assert!(huge.validate().is_err());
@@ -1688,6 +1810,8 @@ mod tests {
             selector: FaultSelector::default(),
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: true,
         };
         assert!(bad_path.validate().is_err());
@@ -1699,6 +1823,8 @@ mod tests {
             selector: FaultSelector::default(),
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: true,
         };
         assert!(bad_coap.validate().is_err());
@@ -1711,6 +1837,8 @@ mod tests {
             selector: FaultSelector::default(),
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: true,
         };
         assert!(bad_stall.validate().is_err());
@@ -1739,6 +1867,8 @@ mod tests {
             },
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         };
         assert!(engine.add_fault(empty.clone(), &snaps).is_err());
@@ -1760,6 +1890,8 @@ mod tests {
             },
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         };
         let added = engine.add_fault(dyn_fw, &snaps).unwrap();
@@ -1787,6 +1919,8 @@ mod tests {
             selector: FaultSelector::default(),
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         };
         let bad = FaultSpec {
@@ -1801,6 +1935,8 @@ mod tests {
             },
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         };
         assert!(engine.add_faults_batch(vec![good, bad], &snaps).is_err());
@@ -1864,6 +2000,8 @@ mod tests {
                     },
                     delay_seconds: None,
                     duration_seconds: None,
+                    start_tick: None,
+                    duration_ticks: None,
                     allow_empty: false,
                 },
                 &snaps,
@@ -1893,6 +2031,8 @@ mod tests {
                     },
                     delay_seconds: None,
                     duration_seconds: None,
+                    start_tick: None,
+                    duration_ticks: None,
                     allow_empty: false,
                 },
                 &snaps,
@@ -1920,6 +2060,8 @@ mod tests {
                     },
                     delay_seconds: None,
                     duration_seconds: None,
+                    start_tick: None,
+                    duration_ticks: None,
                     allow_empty: false,
                 },
                 &snaps,
@@ -1946,6 +2088,8 @@ mod tests {
                     },
                     delay_seconds: None,
                     duration_seconds: Some(0.05),
+                    start_tick: None,
+                    duration_ticks: None,
                     allow_empty: false,
                 },
                 &snaps,
@@ -1967,6 +2111,8 @@ mod tests {
                     },
                     delay_seconds: None,
                     duration_seconds: None,
+                    start_tick: None,
+                    duration_ticks: None,
                     allow_empty: false,
                 },
                 &snaps,
@@ -2005,6 +2151,8 @@ mod tests {
                     },
                     delay_seconds: None,
                     duration_seconds: None,
+                    start_tick: None,
+                    duration_ticks: None,
                     allow_empty: false,
                 },
                 &snaps,
@@ -2021,6 +2169,8 @@ mod tests {
                     },
                     delay_seconds: None,
                     duration_seconds: None,
+                    start_tick: None,
+                    duration_ticks: None,
                     allow_empty: false,
                 },
                 &snaps,
@@ -2041,6 +2191,54 @@ mod tests {
         assert_eq!(
             engine.active_fault_id("sim-01", "coap_error"),
             Some("bb".to_string())
+        );
+    }
+
+    #[test]
+    fn tick_scheduled_fault_activates_and_expires_on_ticks() {
+        let snaps = sample_snapshots();
+        let engine = FaultEngine::new(42, EventLog::noop());
+
+        let summary = engine
+            .add_fault(
+                FaultSpec {
+                    id: Some("tick-fault".into()),
+                    kind: FaultKind::StuckValue {
+                        path: "3303/0/5700".into(),
+                        value: Some(99.0),
+                    },
+                    selector: FaultSelector {
+                        endpoints: vec!["sim-01".into()],
+                        ..Default::default()
+                    },
+                    delay_seconds: None,
+                    duration_seconds: None,
+                    start_tick: Some(3),
+                    duration_ticks: Some(2),
+                    allow_empty: false,
+                },
+                &snaps,
+            )
+            .unwrap();
+        assert!(
+            !summary.active,
+            "fault must start inactive before start_tick"
+        );
+
+        engine.advance_tick(2);
+        let mut readings = [("3303/0/5700", 20.0)];
+        engine.apply_telemetry("sim-01", 2, &mut readings);
+        assert_eq!(readings[0].1, 20.0);
+
+        engine.advance_tick(3);
+        let mut readings = [("3303/0/5700", 20.0)];
+        engine.apply_telemetry("sim-01", 3, &mut readings);
+        assert_eq!(readings[0].1, 99.0);
+
+        engine.advance_tick(5);
+        assert!(
+            engine.list_faults().is_empty(),
+            "fault must expire at start_tick + duration_ticks"
         );
     }
 }

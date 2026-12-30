@@ -5,6 +5,7 @@
 use clap::{Args, Parser, Subcommand};
 use fn_fleetsim::backend::native_sim::{NativeSimBackend, NativeSimBackendConfig};
 use fn_fleetsim::backend::DeviceMode;
+use fn_fleetsim::certs::{init_ca, provision_fleet_certs, ProvisionOptions};
 use fn_fleetsim::config::{
     default_control_socket_path, parse_duration_arg, FleetConfig, DEFAULT_CONTROL_ADDR,
     DEFAULT_CONTROL_SOCK_LINK,
@@ -20,7 +21,8 @@ use fn_fleetsim::faults::{
     DEFAULT_SENSOR_PATH,
 };
 use fn_fleetsim::logs::{
-    allocate_run_id, create_named_run_log_dir, LogRotationConfig, StateDirLock,
+    allocate_run_id, create_named_run_log_dir, prune_old_runs, LogRetentionPolicy,
+    LogRotationConfig, RunDirLock, StateDirLock,
 };
 use fn_fleetsim::proxy::UdpFaultProxy;
 use fn_fleetsim::runner::{FleetRunner, RunOptions};
@@ -90,6 +92,12 @@ enum Commands {
         /// Filter `--endpoints` output by state (`starting`, `registered`, `alive`, `down`, `dead`).
         #[arg(long)]
         state: Option<String>,
+        /// Continuously refresh status until interrupted (Ctrl-C).
+        #[arg(long)]
+        watch: bool,
+        /// Refresh interval for `--watch` (e.g. 1s, 2s, 500ms).
+        #[arg(long, default_value = "2s")]
+        interval: String,
     },
     /// Wait until a target number (or all) endpoints are registered, exiting non-zero on timeout.
     Wait {
@@ -157,6 +165,72 @@ enum Commands {
         #[arg(short, long)]
         target: Option<String>,
     },
+    /// Create a local test CA or provision per-endpoint DTLS 1.2 X.509 certificates.
+    Certs {
+        #[command(subcommand)]
+        action: CertsCommand,
+    },
+    /// Check host environment, file descriptor limits, runtime directories, binaries, and certs.
+    Doctor {
+        /// Optional YAML fleet configuration file to inspect.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Target name defined under `targets:` in the YAML config.
+        #[arg(short, long)]
+        target: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CertsCommand {
+    /// Generate a self-signed ECDSA P-256 local test CA (`ca-cert.pem` and `ca-key.pem`).
+    InitCa {
+        /// Output directory for `ca-cert.pem` and `ca-key.pem`.
+        #[arg(long)]
+        out: PathBuf,
+        /// Common Name (CN) for the CA certificate.
+        #[arg(long, default_value = "fn_fleetsim Local Test CA")]
+        cn: String,
+        /// Validity period in days.
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+        /// Overwrite existing CA files.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Provision per-endpoint X.509 credentials (`ca-root.pem`, `device-chain.pem`, `device.key`).
+    Provision {
+        /// Path to the YAML fleet configuration file.
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Target name defined under `targets:` in the YAML config.
+        #[arg(short, long)]
+        target: Option<String>,
+        /// Override the number of online (U) endpoints.
+        #[arg(long)]
+        online: Option<usize>,
+        /// Override the number of queue-mode (UQ) endpoints.
+        #[arg(long)]
+        queue: Option<usize>,
+        /// Signing CA certificate PEM (leaf-first chain if intermediate CA).
+        #[arg(long)]
+        ca_cert: PathBuf,
+        /// Signing CA private key PEM.
+        #[arg(long)]
+        ca_key: PathBuf,
+        /// Optional root CA certificate PEM when `--ca-cert` is an intermediate CA.
+        #[arg(long)]
+        ca_root: Option<PathBuf>,
+        /// Output directory (defaults to `certs_dir` from the YAML config).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Certificate validity period in days.
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+        /// Regenerate certificates even if valid credentials already exist.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -223,6 +297,12 @@ struct FaultCommonArgs {
     /// Fault TTL duration before automatic expiry (e.g. 60s, 5m, 1h).
     #[arg(long)]
     duration: Option<String>,
+    /// Tick number at which to activate the fault (mutually exclusive with `--delay`).
+    #[arg(long)]
+    start_tick: Option<u64>,
+    /// Lifetime in telemetry/wakeup ticks (mutually exclusive with `--duration`).
+    #[arg(long)]
+    duration_ticks: Option<u64>,
     /// Allow adding a fault even when the selector currently matches 0 endpoints (B36).
     #[arg(long)]
     allow_empty: bool,
@@ -415,6 +495,21 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
             spawn_signal_watcher(shutdown_tx.clone())?;
 
             let run_dir = create_named_run_log_dir(&cfg.log_dir, &run_id)?;
+            let _run_lock = RunDirLock::acquire(&run_dir)?;
+            let prune_summary = prune_old_runs(
+                &cfg.log_dir,
+                &run_dir,
+                LogRetentionPolicy {
+                    keep_runs: cfg.keep_runs,
+                    max_total_bytes: cfg.max_log_dir_bytes,
+                },
+            )?;
+            if prune_summary.removed_runs > 0 {
+                println!(
+                    "  [logs] pruned {} old run(s) ({} bytes reclaimed)",
+                    prune_summary.removed_runs, prune_summary.reclaimed_bytes
+                );
+            }
             let event_log = EventLog::open(&run_dir, cfg.seed)?;
             let fault_engine = FaultEngine::new(cfg.seed, event_log.clone());
             let udp_proxy = if cfg.udp_proxy {
@@ -466,91 +561,70 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
             endpoints,
             cohort,
             state,
+            watch,
+            interval,
         } => {
-            let status = fetch_status(&control).await?;
-            if json {
-                let text = serde_json::to_string_pretty(&status)
-                    .map_err(|e| FleetSimError::Control(e.to_string()))?;
-                println!("{text}");
-                return Ok(());
-            }
-
-            println!(
-                "target={} server={} backend={} uptime={}s active_faults={}",
-                status.target,
-                status.server_uri,
-                status.backend,
-                status.uptime_seconds,
-                status.active_faults
-            );
-            println!(
-                "endpoints: total={} alive={} registered={} down={} (U={}/{}, UQ={}/{}) fota_reboots={} crashes={} telemetry=queued:{}/ack:{}/rej:{}/tmo:{}/err:{}",
-                status.endpoints.total,
-                status.endpoints.alive,
-                status.endpoints.registered,
-                status.endpoints.down,
-                status.endpoints.online_alive,
-                status.endpoints.online_total,
-                status.endpoints.queue_alive,
-                status.endpoints.queue_total,
-                status.fota_reboots,
-                status.crashes,
-                status.telemetry_queued,
-                status.telemetry_acked,
-                status.telemetry_rejected,
-                status.telemetry_timed_out,
-                status.telemetry_failed,
-            );
-            for (name, c) in &status.cohorts {
-                println!(
-                    "  cohort {:<16} total={} alive={} registered={} down={}",
-                    name, c.total, c.alive, c.registered, c.down
-                );
-            }
-            println!("run_dir: {}", status.run_dir);
-
-            if endpoints || cohort.is_some() || state.is_some() {
-                if let Some(ref st) = state {
-                    if !matches!(
-                        st.as_str(),
-                        "starting" | "registered" | "alive" | "down" | "dead"
-                    ) {
-                        return Err(FleetSimError::Config(format!(
-                            "invalid --state '{st}' (expected: starting, registered, alive, down, dead)"
-                        )));
-                    }
-                }
-                println!();
-                println!(
-                    "{:<24} {:<4} {:<14} {:<11} {:<10} {:<7} {:<7} {:<24}",
-                    "ENDPOINT", "MODE", "COHORT", "STATE", "FW", "CRASHES", "REBOOTS", "LAST_ACK"
-                );
-                for ep in &status.endpoint_details {
-                    if let Some(ref filter_cohort) = cohort {
-                        if ep.cohort != *filter_cohort {
-                            continue;
-                        }
-                    }
-                    let label = ep.state_label();
-                    if let Some(ref filter_state) = state {
-                        if label != filter_state.as_str() {
-                            continue;
-                        }
-                    }
-                    println!(
-                        "{:<24} {:<4} {:<14} {:<11} {:<10} {:<7} {:<7} {:<24}",
-                        ep.endpoint,
-                        format!("{:?}", ep.mode),
-                        ep.cohort,
-                        label,
-                        ep.fw_version,
-                        ep.crashes,
-                        ep.fota_reboots,
-                        ep.last_ack_at.as_deref().unwrap_or("-")
-                    );
+            if let Some(ref st) = state {
+                if !matches!(
+                    st.as_str(),
+                    "starting" | "registered" | "alive" | "down" | "dead"
+                ) {
+                    return Err(FleetSimError::Config(format!(
+                        "invalid --state '{st}' (expected: starting, registered, alive, down, dead)"
+                    )));
                 }
             }
-            Ok(())
+            let poll_interval = if watch {
+                Some(parse_duration_arg(&interval)?)
+            } else {
+                None
+            };
+            let mut iteration = 0u64;
+            loop {
+                if watch && !json && iteration > 0 {
+                    println!("---");
+                }
+                let fetch_res = if watch {
+                    tokio::select! {
+                        r = tokio::time::timeout(Duration::from_secs(5), fetch_status(&control)) => {
+                            match r {
+                                Ok(inner) => inner,
+                                Err(_) => Err(FleetSimError::Control("status request timed out after 5s".into())),
+                            }
+                        }
+                        _ = tokio::signal::ctrl_c() => {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    fetch_status(&control).await
+                };
+                match fetch_res {
+                    Ok(status) => {
+                        print_status(
+                            &status,
+                            json,
+                            endpoints,
+                            cohort.as_deref(),
+                            state.as_deref(),
+                        )?;
+                    }
+                    Err(err) if watch => {
+                        eprintln!("warning: status fetch failed: {err}");
+                    }
+                    Err(err) => return Err(err),
+                }
+                iteration += 1;
+                let Some(wait_dur) = poll_interval else {
+                    return Ok(());
+                };
+                tokio::select! {
+                    _ = sleep(wait_dur) => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        return Ok(());
+                    }
+                }
+            }
         }
         Commands::Wait {
             control,
@@ -692,6 +766,264 @@ async fn run_cli(cli: Cli) -> Result<(), FleetSimError> {
             );
             Ok(())
         }
+        Commands::Certs { action } => run_certs_command(action),
+        Commands::Doctor { config, target } => run_doctor_command(config, target),
+    }
+}
+
+fn print_status(
+    status: &fn_fleetsim::control::FleetStatus,
+    json: bool,
+    endpoints: bool,
+    cohort: Option<&str>,
+    state: Option<&str>,
+) -> Result<(), FleetSimError> {
+    if json {
+        let text = serde_json::to_string_pretty(status)
+            .map_err(|e| FleetSimError::Control(e.to_string()))?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    println!(
+        "target={} server={} backend={} uptime={}s active_faults={}",
+        status.target,
+        status.server_uri,
+        status.backend,
+        status.uptime_seconds,
+        status.active_faults
+    );
+    println!(
+        "endpoints: total={} alive={} registered={} down={} (U={}/{}, UQ={}/{}) fota_reboots={} crashes={} telemetry=queued:{}/ack:{}/rej:{}/tmo:{}/err:{}",
+        status.endpoints.total,
+        status.endpoints.alive,
+        status.endpoints.registered,
+        status.endpoints.down,
+        status.endpoints.online_alive,
+        status.endpoints.online_total,
+        status.endpoints.queue_alive,
+        status.endpoints.queue_total,
+        status.fota_reboots,
+        status.crashes,
+        status.telemetry_queued,
+        status.telemetry_acked,
+        status.telemetry_rejected,
+        status.telemetry_timed_out,
+        status.telemetry_failed,
+    );
+    for (name, c) in &status.cohorts {
+        println!(
+            "  cohort {:<16} total={} alive={} registered={} down={}",
+            name, c.total, c.alive, c.registered, c.down
+        );
+    }
+    println!("run_dir: {}", status.run_dir);
+
+    if endpoints || cohort.is_some() || state.is_some() {
+        println!();
+        println!(
+            "{:<24} {:<4} {:<14} {:<11} {:<10} {:<7} {:<7} {:<24}",
+            "ENDPOINT", "MODE", "COHORT", "STATE", "FW", "CRASHES", "REBOOTS", "LAST_ACK"
+        );
+        for ep in &status.endpoint_details {
+            if let Some(filter_cohort) = cohort {
+                if ep.cohort != filter_cohort {
+                    continue;
+                }
+            }
+            let label = ep.state_label();
+            if let Some(filter_state) = state {
+                if label != filter_state {
+                    continue;
+                }
+            }
+            println!(
+                "{:<24} {:<4} {:<14} {:<11} {:<10} {:<7} {:<7} {:<24}",
+                ep.endpoint,
+                format!("{:?}", ep.mode),
+                ep.cohort,
+                label,
+                ep.fw_version,
+                ep.crashes,
+                ep.fota_reboots,
+                ep.last_ack_at.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_doctor_command(
+    config_path: Option<PathBuf>,
+    target: Option<String>,
+) -> Result<(), FleetSimError> {
+    let mut failures = 0usize;
+    let mut warnings = 0usize;
+
+    let (soft_nofile, hard_nofile) = get_nofile_limits();
+    println!("fn_fleetsim doctor");
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(&runtime_dir);
+        if p.is_dir() {
+            println!("  [OK]   XDG_RUNTIME_DIR={}", p.display());
+        } else {
+            warnings += 1;
+            println!(
+                "  [WARN] XDG_RUNTIME_DIR={} does not exist (will fall back to /tmp)",
+                p.display()
+            );
+        }
+    } else {
+        println!(
+            "  [OK]   XDG_RUNTIME_DIR unset (control socket falls back to /tmp/fn_fleetsim-<uid>)"
+        );
+    }
+
+    let mut required_fds = 1024u64;
+    if let Some(cfg_path) = config_path {
+        match FleetConfig::load(&cfg_path, target.as_deref()) {
+            Ok(cfg) => {
+                let (u_count, uq_count) = cfg.endpoint_counts();
+                let total = u_count + uq_count;
+                required_fds = ((total as u64) * 10 + 256).max(1024);
+                println!(
+                    "  [OK]   config {} (target={}, server={}, endpoints={} [{} U, {} UQ])",
+                    cfg_path.display(),
+                    cfg.target_name,
+                    cfg.server_uri,
+                    total,
+                    u_count,
+                    uq_count
+                );
+                match cfg.validate_binaries() {
+                    Ok(()) => println!("  [OK]   native_sim binaries executable and compatible"),
+                    Err(err) => {
+                        failures += 1;
+                        println!("  [FAIL] binaries: {err}");
+                    }
+                }
+                match cfg.validate_certs() {
+                    Ok(()) => {
+                        if cfg.server_uri.starts_with("coaps://") {
+                            println!("  [OK]   DTLS X.509 certificates valid for all {total} endpoint(s)");
+                        } else {
+                            println!("  [OK]   plaintext CoAP target (no DTLS certs required)");
+                        }
+                    }
+                    Err(err) => {
+                        failures += 1;
+                        println!("  [FAIL] certs: {err}");
+                    }
+                }
+                match std::net::TcpListener::bind(cfg.control_addr) {
+                    Ok(_) => println!("  [OK]   control_addr {} is available", cfg.control_addr),
+                    Err(err) => {
+                        warnings += 1;
+                        println!(
+                            "  [WARN] control_addr {} currently unavailable ({err})",
+                            cfg.control_addr
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                failures += 1;
+                println!("  [FAIL] config {}: {err}", cfg_path.display());
+            }
+        }
+    }
+
+    if hard_nofile < required_fds {
+        failures += 1;
+        println!(
+            "  [FAIL] RLIMIT_NOFILE soft={soft_nofile} hard={hard_nofile} (need >= {required_fds}; raise ulimit -n)"
+        );
+    } else if soft_nofile < required_fds {
+        warnings += 1;
+        println!(
+            "  [WARN] RLIMIT_NOFILE soft={soft_nofile} hard={hard_nofile} (fn_fleetsim will auto-raise soft limit to {required_fds} on start)"
+        );
+    } else {
+        println!(
+            "  [OK]   RLIMIT_NOFILE soft={soft_nofile} hard={hard_nofile} (required >= {required_fds})"
+        );
+    }
+
+    if failures > 0 {
+        return Err(FleetSimError::Prerequisite(format!(
+            "doctor found {failures} failure(s) and {warnings} warning(s)"
+        )));
+    }
+    println!("Doctor passed ({warnings} warning(s)).");
+    Ok(())
+}
+
+fn get_nofile_limits() -> (u64, u64) {
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+            (rl.rlim_cur, rl.rlim_max)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+fn run_certs_command(action: CertsCommand) -> Result<(), FleetSimError> {
+    match action {
+        CertsCommand::InitCa {
+            out,
+            cn,
+            days,
+            force,
+        } => {
+            let paths = init_ca(&out, &cn, days, force)?;
+            println!("Created local test CA:");
+            println!("  CA cert: {}", paths.ca_cert.display());
+            println!("  CA key:  {} (0600)", paths.ca_key.display());
+            Ok(())
+        }
+        CertsCommand::Provision {
+            config,
+            target,
+            online,
+            queue,
+            ca_cert,
+            ca_key,
+            ca_root,
+            out,
+            days,
+            force,
+        } => {
+            let mut cfg = FleetConfig::load(&config, target.as_deref())?;
+            cfg.apply_overrides(None, online, queue)?;
+            let out_dir = out.or(cfg.certs_dir.clone()).ok_or_else(|| {
+                FleetSimError::Config(
+                    "certs provision requires --out or certs_dir set in the YAML config".into(),
+                )
+            })?;
+            let endpoints: Vec<String> = cfg
+                .build_device_specs()
+                .into_iter()
+                .map(|s| s.endpoint)
+                .collect();
+            let summary = provision_fleet_certs(&ProvisionOptions {
+                endpoints,
+                out_dir,
+                ca_cert_path: ca_cert,
+                ca_key_path: ca_key,
+                ca_root_path: ca_root,
+                days,
+                force,
+            })?;
+            println!(
+                "Provisioned DTLS credentials in {}: generated={}, skipped={}",
+                summary.out_dir.display(),
+                summary.generated,
+                summary.skipped
+            );
+            Ok(())
+        }
     }
 }
 
@@ -804,6 +1136,8 @@ async fn run_fault_command(action: FaultCommand) -> Result<(), FleetSimError> {
                 selector,
                 delay_seconds,
                 duration_seconds,
+                start_tick: common.start_tick,
+                duration_ticks: common.duration_ticks,
                 allow_empty: common.allow_empty,
             };
             spec.validate()?;
@@ -841,16 +1175,28 @@ async fn run_fault_command(action: FaultCommand) -> Result<(), FleetSimError> {
             }
             println!(
                 "{:<20} {:<15} {:<10} {:<9} {:<24}",
-                "ID", "TYPE", "STATE", "MATCHED", "EXPIRES_AT"
+                "ID", "TYPE", "STATE", "MATCHED", "SCHEDULE / EXPIRES"
             );
             for f in faults {
+                let schedule = if let Some(exp) = f.expires_at.as_deref() {
+                    exp.to_string()
+                } else if f.start_tick.is_some() || f.expires_at_tick.is_some() {
+                    match (f.start_tick, f.expires_at_tick) {
+                        (Some(s), Some(e)) => format!("ticks {s}..{e}"),
+                        (Some(s), None) => format!("from tick {s}"),
+                        (None, Some(e)) => format!("until tick {e}"),
+                        (None, None) => "-".to_string(),
+                    }
+                } else {
+                    "-".to_string()
+                };
                 println!(
                     "{:<20} {:<15} {:<10} {:<9} {:<24}",
                     f.id,
                     f.kind.kind_name(),
                     if f.active { "active" } else { "scheduled" },
                     f.matched_endpoints.len(),
-                    f.expires_at.as_deref().unwrap_or("-")
+                    schedule
                 );
             }
             Ok(())

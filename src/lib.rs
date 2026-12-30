@@ -5,6 +5,7 @@
 //! Standalone, vendor-neutral LwM2M fleet simulator library.
 
 pub mod backend;
+pub mod certs;
 pub mod config;
 pub mod control;
 pub mod error;

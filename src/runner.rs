@@ -18,17 +18,114 @@ use crate::faults::FaultEngine;
 use crate::logs::create_run_log_dir;
 use crate::proxy::UdpFaultProxy;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{watch, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, Instant};
 
 const MAX_CONCURRENT_SHELL_OPS: usize = 64;
+const ERROR_GROUP_WINDOW: Duration = Duration::from_secs(5);
+
+struct ErrorBucket {
+    window_start: Instant,
+    suppressed: u64,
+    last_endpoint: String,
+    last_error: String,
+}
+
+/// Groups repetitive per-endpoint outage errors into periodic stderr summaries.
+#[derive(Clone, Default)]
+struct ErrorAggregator {
+    buckets: Arc<StdMutex<HashMap<&'static str, ErrorBucket>>>,
+}
+
+impl ErrorAggregator {
+    fn report(&self, category: &'static str, endpoint: &str, err: &FleetSimError) {
+        let now = Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            eprintln!("[{category}] {endpoint}: {err}");
+            return;
+        };
+        match guard.get_mut(category) {
+            None => {
+                eprintln!("[{category}] {endpoint}: {err}");
+                guard.insert(
+                    category,
+                    ErrorBucket {
+                        window_start: now,
+                        suppressed: 0,
+                        last_endpoint: endpoint.to_string(),
+                        last_error: err.to_string(),
+                    },
+                );
+            }
+            Some(bucket) => {
+                if now.duration_since(bucket.window_start) >= ERROR_GROUP_WINDOW {
+                    if bucket.suppressed > 0 {
+                        eprintln!(
+                            "[{category}] {} additional error(s) in last {}s (latest {}: {})",
+                            bucket.suppressed,
+                            ERROR_GROUP_WINDOW.as_secs(),
+                            bucket.last_endpoint,
+                            bucket.last_error
+                        );
+                    }
+                    eprintln!("[{category}] {endpoint}: {err}");
+                    bucket.window_start = now;
+                    bucket.suppressed = 0;
+                    bucket.last_endpoint = endpoint.to_string();
+                    bucket.last_error = err.to_string();
+                } else {
+                    bucket.suppressed += 1;
+                    bucket.last_endpoint = endpoint.to_string();
+                    bucket.last_error = err.to_string();
+                }
+            }
+        }
+    }
+
+    fn flush_expired(&self) {
+        let now = Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            return;
+        };
+        guard.retain(|category, bucket| {
+            if now.duration_since(bucket.window_start) >= ERROR_GROUP_WINDOW {
+                if bucket.suppressed > 0 {
+                    eprintln!(
+                        "[{category}] {} additional error(s) in last {}s (latest {}: {})",
+                        bucket.suppressed,
+                        ERROR_GROUP_WINDOW.as_secs(),
+                        bucket.last_endpoint,
+                        bucket.last_error
+                    );
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn flush_all(&self) {
+        let Ok(mut guard) = self.buckets.lock() else {
+            return;
+        };
+        for (category, bucket) in guard.drain() {
+            if bucket.suppressed > 0 {
+                eprintln!(
+                    "[{category}] {} additional error(s) before shutdown (latest {}: {})",
+                    bucket.suppressed, bucket.last_endpoint, bucket.last_error
+                );
+            }
+        }
+    }
+}
 
 /// Runtime options for `FleetRunner`.
 #[derive(Debug, Clone, Default)]
@@ -104,6 +201,7 @@ pub struct FleetRunner {
     event_log: EventLog,
     fault_engine: FaultEngine,
     udp_proxy: Option<Arc<UdpFaultProxy>>,
+    error_aggregator: ErrorAggregator,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     stopped: bool,
@@ -203,6 +301,8 @@ impl FleetRunner {
                     "mode": format!("{:?}", s.mode),
                     "cohort": s.cohort,
                     "tags": s.tags,
+                    "model_number": s.model_number,
+                    "hw_version": s.hw_version,
                 })
             })
             .collect();
@@ -234,6 +334,7 @@ impl FleetRunner {
             event_log,
             fault_engine,
             udp_proxy,
+            error_aggregator: ErrorAggregator::default(),
             shutdown_tx,
             tasks: servers.tasks,
             stopped: false,
@@ -277,7 +378,8 @@ impl FleetRunner {
         specs: &[DeviceSpec],
         fail_fast: bool,
     ) -> Result<(), FleetSimError> {
-        let stagger = Duration::from_secs_f64(self.config.native_sim.stagger_seconds);
+        let spacing = self.config.native_sim.startup_spacing();
+        let concurrency = self.config.native_sim.startup_concurrency.max(1);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         println!(
@@ -293,58 +395,111 @@ impl FleetRunner {
         println!("  Control TCP: http://{} (read-only)", self.control_addr);
         println!("  Control UDS: {} (0600)", self.control_socket.display());
 
+        let sem = Arc::new(Semaphore::new(concurrency));
+        let mut join_set: JoinSet<(DeviceSpec, Result<(), FleetSimError>)> = JoinSet::new();
         let mut failed_count = 0usize;
+        let mut first_err: Option<FleetSimError> = None;
 
         for (idx, spec) in specs.iter().enumerate() {
+            // Drain completed startup tasks to surface failures promptly under fail_fast.
+            while let Some(joined) = join_set.try_join_next() {
+                match joined {
+                    Ok((done_spec, res)) => {
+                        self.record_startup_result(
+                            &done_spec,
+                            res,
+                            &mut failed_count,
+                            &mut first_err,
+                        );
+                    }
+                    Err(join_err) => {
+                        failed_count += 1;
+                        let err =
+                            FleetSimError::Control(format!("startup task panicked: {join_err}"));
+                        eprintln!("  [startup] {err}");
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if fail_fast {
+                if let Some(err) = first_err.take() {
+                    join_set.abort_all();
+                    return Err(err);
+                }
+            }
             if *shutdown_rx.borrow() {
+                join_set.abort_all();
                 return Ok(());
             }
-            let start_fut = self
-                .backend
-                .start_device(spec.clone(), &self.config.server_uri);
-            let res = tokio::select! {
-                r = start_fut => r,
+
+            let permit = loop {
+                tokio::select! {
+                    p = Arc::clone(&sem).acquire_owned() => match p {
+                        Ok(permit) => break permit,
+                        Err(_) => {
+                            join_set.abort_all();
+                            return Ok(());
+                        }
+                    },
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            join_set.abort_all();
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+
+            let backend = Arc::clone(&self.backend);
+            let server_uri = self.config.server_uri.clone();
+            let spec_owned = spec.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                let res = backend.start_device(spec_owned.clone(), &server_uri).await;
+                (spec_owned, res)
+            });
+
+            if !spacing.is_zero()
+                && idx + 1 < specs.len()
+                && wait_or_stop(spacing, &mut shutdown_rx).await
+            {
+                join_set.abort_all();
+                return Ok(());
+            }
+        }
+
+        while !join_set.is_empty() {
+            let joined = tokio::select! {
+                res = join_set.join_next() => res,
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
+                        join_set.abort_all();
                         return Ok(());
                     }
                     continue;
                 }
             };
-            match res {
-                Ok(()) => {
-                    println!(
-                        "  [{}/{:?}] started {} (cohort={})",
-                        self.backend.name(),
-                        spec.mode,
-                        spec.endpoint,
-                        spec.cohort
-                    );
+            match joined {
+                Some(Ok((done_spec, res))) => {
+                    self.record_startup_result(&done_spec, res, &mut failed_count, &mut first_err);
                 }
-                Err(err) => {
+                Some(Err(join_err)) => {
                     failed_count += 1;
-                    eprintln!(
-                        "  [{}/{:?}] failed to start {}: {err}",
-                        self.backend.name(),
-                        spec.mode,
-                        spec.endpoint
-                    );
-                    self.event_log.record(
-                        Some(&spec.endpoint),
-                        EventCategory::Lifecycle,
-                        EventPhase::Observed,
-                        json!({"event": "endpoint_start_failed", "error": err.to_string()}),
-                    );
-                    if fail_fast {
-                        return Err(err);
+                    let err = FleetSimError::Control(format!("startup task panicked: {join_err}"));
+                    eprintln!("  [startup] {err}");
+                    if first_err.is_none() {
+                        first_err = Some(err);
                     }
                 }
+                None => {}
             }
-            if !stagger.is_zero()
-                && idx + 1 < specs.len()
-                && wait_or_stop(stagger, &mut shutdown_rx).await
-            {
-                return Ok(());
+            if fail_fast {
+                if let Some(err) = first_err.take() {
+                    join_set.abort_all();
+                    return Err(err);
+                }
             }
         }
 
@@ -366,6 +521,7 @@ impl FleetRunner {
             // B47: Schedule telemetry, wakeup, and churn for ALL configured endpoints
             // (so endpoints that failed initial start work normally after manual restart).
             let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_SHELL_OPS));
+            self.spawn_fleet_tick_task();
             self.spawn_fault_scheduler_task();
             self.spawn_telemetry_tasks(specs, Arc::clone(&semaphore));
             self.spawn_wakeup_tasks(specs, semaphore);
@@ -374,10 +530,69 @@ impl FleetRunner {
         Ok(())
     }
 
+    /// Single fixed-rate fleet tick clock used by tick-scheduled faults (`start_tick`/`duration_ticks`).
+    fn spawn_fleet_tick_task(&mut self) {
+        let Some(period) = self.config.fleet_tick_period() else {
+            return;
+        };
+        let fault_engine = self.fault_engine.clone();
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let handle = tokio::spawn(async move {
+            let mut tick: u64 = 0;
+            loop {
+                if wait_or_stop(period, &mut shutdown_rx).await {
+                    return;
+                }
+                tick = tick.wrapping_add(1);
+                fault_engine.advance_tick(tick);
+            }
+        });
+        self.tasks.push(handle);
+    }
+
+    fn record_startup_result(
+        &self,
+        spec: &DeviceSpec,
+        res: Result<(), FleetSimError>,
+        failed_count: &mut usize,
+        first_err: &mut Option<FleetSimError>,
+    ) {
+        match res {
+            Ok(()) => {
+                println!(
+                    "  [{}/{:?}] started {} (cohort={})",
+                    self.backend.name(),
+                    spec.mode,
+                    spec.endpoint,
+                    spec.cohort
+                );
+            }
+            Err(err) => {
+                *failed_count += 1;
+                eprintln!(
+                    "  [{}/{:?}] failed to start {}: {err}",
+                    self.backend.name(),
+                    spec.mode,
+                    spec.endpoint
+                );
+                self.event_log.record(
+                    Some(&spec.endpoint),
+                    EventCategory::Lifecycle,
+                    EventPhase::Observed,
+                    json!({"event": "endpoint_start_failed", "error": err.to_string()}),
+                );
+                if first_err.is_none() {
+                    *first_err = Some(err);
+                }
+            }
+        }
+    }
+
     fn spawn_fault_scheduler_task(&mut self) {
         let fault_engine = self.fault_engine.clone();
         let backend = Arc::clone(&self.backend);
         let udp_proxy = self.udp_proxy.clone();
+        let errors = self.error_aggregator.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         // B76: Bounded concurrency + per-endpoint deduplication so a hung/slow endpoint
         // never blocks fault delivery or TTL expiry for other endpoints.
@@ -402,6 +617,7 @@ impl FleetRunner {
                 if wait_or_stop(Duration::from_millis(100), &mut shutdown_rx).await {
                     return;
                 }
+                errors.flush_expired();
                 fault_engine.tick_lifecycle();
                 // B37: Re-evaluate dynamic fw_versions selectors after FOTA upgrades.
                 let snaps = backend.snapshots().await;
@@ -427,6 +643,7 @@ impl FleetRunner {
                     let backend_c = Arc::clone(&backend);
                     let sem_c = Arc::clone(&fault_sem);
                     let in_flight_c = Arc::clone(&in_flight_fw_sync);
+                    let errors_c = errors.clone();
                     let shutdown_c = shutdown_rx.clone();
                     tokio::spawn(async move {
                         let _guard = InFlightGuard {
@@ -440,7 +657,7 @@ impl FleetRunner {
                             return;
                         }
                         if let Err(err) = backend_c.sync_firmware_faults(&ep, &cmds).await {
-                            eprintln!("[fault] {ep}: firmware fault sync failed: {err}");
+                            errors_c.report("fault", &ep, &err);
                         }
                     });
                 }
@@ -508,11 +725,10 @@ impl FleetRunner {
         for (idx, spec) in online_specs.into_iter().enumerate() {
             let backend = Arc::clone(&self.backend);
             let fault_engine = self.fault_engine.clone();
+            let errors = self.error_aggregator.clone();
             let mut shutdown_rx = self.shutdown_tx.subscribe();
             let sem = Arc::clone(&semaphore);
-            let stagger_delay = Duration::from_secs_f64((period_secs / count as f64) * idx as f64);
-            let initial_delay = stagger_delay.min(Duration::from_secs(5))
-                + Duration::from_millis((idx as u64 * 10) % 200);
+            let initial_delay = Duration::from_secs_f64((period_secs / count as f64) * idx as f64);
 
             let handle = tokio::spawn(async move {
                 if wait_or_stop(initial_delay, &mut shutdown_rx).await {
@@ -528,7 +744,7 @@ impl FleetRunner {
                             return;
                         }
                         if let Err(err) = backend.send_telemetry(&spec.endpoint, &readings).await {
-                            eprintln!("[telemetry] {}: send failed: {err}", spec.endpoint);
+                            errors.report("telemetry", &spec.endpoint, &err);
                         }
                     }
                     tick = tick.wrapping_add(1);
@@ -563,6 +779,7 @@ impl FleetRunner {
         for (idx, spec) in uq_specs.into_iter().enumerate() {
             let backend = Arc::clone(&self.backend);
             let fault_engine = self.fault_engine.clone();
+            let errors = self.error_aggregator.clone();
             let mut shutdown_rx = self.shutdown_tx.subscribe();
             let sem = Arc::clone(&semaphore);
             let initial_delay =
@@ -590,7 +807,7 @@ impl FleetRunner {
                             let slice_opt = readings_arr.as_mut().map(|r| &r[..]);
                             if let Err(err) = backend.queue_wakeup(&spec.endpoint, slice_opt).await
                             {
-                                eprintln!("[wakeup] {}: update failed: {err}", spec.endpoint);
+                                errors.report("wakeup", &spec.endpoint, &err);
                             }
                         }
                     }
@@ -613,6 +830,7 @@ impl FleetRunner {
         let endpoints: Vec<String> = specs.iter().map(|s| s.endpoint.clone()).collect();
         let backend = Arc::clone(&self.backend);
         let event_log = self.event_log.clone();
+        let errors = self.error_aggregator.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         println!(
@@ -647,7 +865,7 @@ impl FleetRunner {
                             );
                         }
                         Ok(false) => {}
-                        Err(err) => eprintln!("[churn] {ep}: net down failed: {err}"),
+                        Err(err) => errors.report("churn-down", ep, &err),
                     }
                 }
                 offset = (offset + batch) % endpoints.len();
@@ -680,7 +898,7 @@ impl FleetRunner {
                             );
                         }
                         Ok(false) => {}
-                        Err(err) => eprintln!("[churn] {ep}: net up failed: {err}"),
+                        Err(err) => errors.report("churn-up", ep, &err),
                     }
                 }
                 if !brought_up.is_empty() {
@@ -766,6 +984,7 @@ impl FleetRunner {
             let _ = task.await;
         }
 
+        self.error_aggregator.flush_all();
         self.fault_engine.clear_all_on_shutdown();
 
         self.event_log.record(

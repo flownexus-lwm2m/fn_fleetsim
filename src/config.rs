@@ -64,6 +64,10 @@ pub struct CohortConfig {
     pub queue_count: Option<usize>,
     #[serde(default)]
     pub endpoint_prefix: Option<String>,
+    #[serde(default)]
+    pub model_number: Option<String>,
+    #[serde(default)]
+    pub hw_version: Option<String>,
 }
 
 /// Rotating network churn configuration (`net down` / `net up`).
@@ -108,6 +112,10 @@ struct RawNativeSimConfig {
     shell_prefix: String,
     #[serde(default = "default_stagger_seconds")]
     stagger_seconds: f64,
+    #[serde(default = "default_startup_concurrency")]
+    startup_concurrency: usize,
+    #[serde(default)]
+    startup_rate_per_second: Option<f64>,
     #[serde(default = "default_queue_wakeup_seconds")]
     queue_wakeup_seconds: f64,
     #[serde(default)]
@@ -124,6 +132,8 @@ impl Default for RawNativeSimConfig {
             queue_binary: None,
             shell_prefix: default_shell_prefix(),
             stagger_seconds: default_stagger_seconds(),
+            startup_concurrency: default_startup_concurrency(),
+            startup_rate_per_second: None,
             queue_wakeup_seconds: default_queue_wakeup_seconds(),
             churn: ChurnConfig::default(),
         }
@@ -142,6 +152,8 @@ pub struct NativeSimConfig {
     pub queue_binary_explicit: bool,
     pub shell_prefix: String,
     pub stagger_seconds: f64,
+    pub startup_concurrency: usize,
+    pub startup_rate_per_second: Option<f64>,
     pub queue_wakeup_seconds: f64,
     pub churn: ChurnConfig,
 }
@@ -155,6 +167,16 @@ impl NativeSimConfig {
     /// Path to the queue-mode (`UQ`) `native_sim` executable (already absolutized).
     pub fn resolved_queue_binary(&self) -> PathBuf {
         self.queue_binary.clone()
+    }
+
+    /// Spacing between consecutive endpoint launch starts.
+    /// Uses `1 / startup_rate_per_second` when set, otherwise `stagger_seconds`.
+    pub fn startup_spacing(&self) -> Duration {
+        if let Some(rate) = self.startup_rate_per_second {
+            Duration::from_secs_f64(1.0 / rate)
+        } else {
+            Duration::from_secs_f64(self.stagger_seconds)
+        }
     }
 }
 
@@ -187,6 +209,10 @@ struct RawFleetConfig {
     log_backup_count: usize,
     #[serde(default = "default_compress_rotated_logs")]
     compress_rotated_logs: bool,
+    #[serde(default)]
+    keep_runs: Option<usize>,
+    #[serde(default)]
+    max_log_dir_bytes: Option<u64>,
     #[serde(default = "default_udp_proxy")]
     udp_proxy: bool,
     #[serde(default = "default_telemetry_interval")]
@@ -217,6 +243,8 @@ pub struct FleetConfig {
     pub log_max_bytes: u64,
     pub log_backup_count: usize,
     pub compress_rotated_logs: bool,
+    pub keep_runs: Option<usize>,
+    pub max_log_dir_bytes: Option<u64>,
     pub udp_proxy: bool,
     pub telemetry_interval_seconds: f64,
     pub status_interval_seconds: f64,
@@ -305,6 +333,14 @@ impl FleetConfig {
         if raw.log_max_bytes == 0 {
             return Err(FleetSimError::Config("log_max_bytes must be >= 1".into()));
         }
+        if raw.keep_runs == Some(0) {
+            return Err(FleetSimError::Config("keep_runs must be >= 1".into()));
+        }
+        if raw.max_log_dir_bytes == Some(0) {
+            return Err(FleetSimError::Config(
+                "max_log_dir_bytes must be >= 1".into(),
+            ));
+        }
         if !raw.telemetry_interval_seconds.is_finite() || raw.telemetry_interval_seconds < 0.0 {
             return Err(FleetSimError::Config(
                 "telemetry_interval_seconds must be >= 0".into(),
@@ -327,10 +363,31 @@ impl FleetConfig {
                 "native_sim.shell_prefix must be non-empty".into(),
             ));
         }
-        if !ns.stagger_seconds.is_finite() || ns.stagger_seconds < 0.0 {
+        if !ns.stagger_seconds.is_finite()
+            || ns.stagger_seconds < 0.0
+            || ns.stagger_seconds > MAX_DURATION_SECONDS
+        {
+            return Err(FleetSimError::Config(format!(
+                "native_sim.stagger_seconds must be >= 0 and <= {MAX_DURATION_SECONDS}"
+            )));
+        }
+        if ns.startup_concurrency == 0 {
             return Err(FleetSimError::Config(
-                "native_sim.stagger_seconds must be >= 0".into(),
+                "native_sim.startup_concurrency must be >= 1".into(),
             ));
+        }
+        if let Some(rate) = ns.startup_rate_per_second {
+            let spacing = 1.0 / rate;
+            if !rate.is_finite()
+                || rate <= 0.0
+                || !spacing.is_finite()
+                || spacing > MAX_DURATION_SECONDS
+                || Duration::try_from_secs_f64(spacing).is_err()
+            {
+                return Err(FleetSimError::Config(format!(
+                    "native_sim.startup_rate_per_second must be finite and produce a spacing <= {MAX_DURATION_SECONDS}s"
+                )));
+            }
         }
         if !ns.queue_wakeup_seconds.is_finite() || ns.queue_wakeup_seconds < 0.0 {
             return Err(FleetSimError::Config(
@@ -367,6 +424,25 @@ impl FleetConfig {
                 if prefix.trim().is_empty() {
                     return Err(FleetSimError::Config(format!(
                         "cohort '{}' endpoint_prefix must be non-empty",
+                        cohort.name
+                    )));
+                }
+            }
+            if let Some(model) = &cohort.model_number {
+                if model.trim().is_empty()
+                    || model.len() > 63
+                    || model.chars().any(char::is_control)
+                {
+                    return Err(FleetSimError::Config(format!(
+                        "cohort '{}' model_number must be 1..=63 printable characters",
+                        cohort.name
+                    )));
+                }
+            }
+            if let Some(hw) = &cohort.hw_version {
+                if hw.trim().is_empty() || hw.len() > 31 || hw.chars().any(char::is_control) {
+                    return Err(FleetSimError::Config(format!(
+                        "cohort '{}' hw_version must be 1..=31 printable characters",
                         cohort.name
                     )));
                 }
@@ -437,6 +513,7 @@ impl FleetConfig {
                 .unwrap_or_else(|| Path::new(default_queue)),
         );
 
+        let has_tick_clock = raw.telemetry_interval_seconds > 0.0 || ns.queue_wakeup_seconds > 0.0;
         let mut seen_fault_ids = HashSet::new();
         for fault in &raw.faults {
             fault.validate()?;
@@ -446,6 +523,11 @@ impl FleetConfig {
                     "network fault '{}' requires udp_proxy: true",
                     fault.kind.kind_name()
                 )));
+            }
+            if !has_tick_clock && (fault.start_tick.is_some() || fault.duration_ticks.is_some()) {
+                return Err(FleetSimError::Config(
+                    "tick-scheduled faults require telemetry_interval_seconds > 0 or native_sim.queue_wakeup_seconds > 0".into(),
+                ));
             }
             if let Some(ref id) = fault.id {
                 if !seen_fault_ids.insert(id.clone()) {
@@ -470,6 +552,8 @@ impl FleetConfig {
             log_max_bytes: raw.log_max_bytes,
             log_backup_count: raw.log_backup_count,
             compress_rotated_logs: raw.compress_rotated_logs,
+            keep_runs: raw.keep_runs,
+            max_log_dir_bytes: raw.max_log_dir_bytes,
             udp_proxy: raw.udp_proxy,
             telemetry_interval_seconds: raw.telemetry_interval_seconds,
             status_interval_seconds: raw.status_interval_seconds,
@@ -485,6 +569,8 @@ impl FleetConfig {
                 queue_binary_explicit,
                 shell_prefix: ns.shell_prefix.clone(),
                 stagger_seconds: ns.stagger_seconds,
+                startup_concurrency: ns.startup_concurrency,
+                startup_rate_per_second: ns.startup_rate_per_second,
                 queue_wakeup_seconds: ns.queue_wakeup_seconds,
                 churn: ns.churn.clone(),
             },
@@ -639,6 +725,8 @@ impl FleetConfig {
                     DeviceMode::U,
                     "default".to_string(),
                     BTreeMap::new(),
+                    None,
+                    None,
                     global_idx,
                     &mut rng,
                 ));
@@ -650,6 +738,8 @@ impl FleetConfig {
                     DeviceMode::UQ,
                     "default".to_string(),
                     BTreeMap::new(),
+                    None,
+                    None,
                     global_idx,
                     &mut rng,
                 ));
@@ -670,6 +760,8 @@ impl FleetConfig {
                         DeviceMode::U,
                         cohort.name.clone(),
                         cohort.tags.clone(),
+                        cohort.model_number.clone(),
+                        cohort.hw_version.clone(),
                         global_idx,
                         &mut rng,
                     ));
@@ -681,6 +773,8 @@ impl FleetConfig {
                         DeviceMode::UQ,
                         cohort.name.clone(),
                         cohort.tags.clone(),
+                        cohort.model_number.clone(),
+                        cohort.hw_version.clone(),
                         global_idx,
                         &mut rng,
                     ));
@@ -705,6 +799,8 @@ impl FleetConfig {
                     DeviceMode::U,
                     cohort.name.clone(),
                     cohort.tags.clone(),
+                    cohort.model_number.clone(),
+                    cohort.hw_version.clone(),
                     global_idx,
                     &mut rng,
                 ));
@@ -722,6 +818,8 @@ impl FleetConfig {
                     DeviceMode::UQ,
                     cohort.name.clone(),
                     cohort.tags.clone(),
+                    cohort.model_number.clone(),
+                    cohort.hw_version.clone(),
                     global_idx,
                     &mut rng,
                 ));
@@ -738,6 +836,20 @@ impl FleetConfig {
         let u = specs.iter().filter(|s| s.mode == DeviceMode::U).count();
         let uq = specs.iter().filter(|s| s.mode == DeviceMode::UQ).count();
         (u, uq)
+    }
+
+    /// Fixed-rate fleet tick period used by tick-scheduled faults (`start_tick` / `duration_ticks`).
+    /// Uses `telemetry_interval_seconds` when enabled, otherwise `native_sim.queue_wakeup_seconds`.
+    pub fn fleet_tick_period(&self) -> Option<Duration> {
+        if self.telemetry_interval_seconds > 0.0 {
+            Some(Duration::from_secs_f64(self.telemetry_interval_seconds))
+        } else if self.native_sim.queue_wakeup_seconds > 0.0 {
+            Some(Duration::from_secs_f64(
+                self.native_sim.queue_wakeup_seconds,
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -927,11 +1039,14 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_spec(
     endpoint: String,
     mode: DeviceMode,
     cohort: String,
     tags: BTreeMap<String, String>,
+    model_number: Option<String>,
+    hw_version: Option<String>,
     idx: usize,
     rng: &mut StdRng,
 ) -> DeviceSpec {
@@ -943,6 +1058,8 @@ fn make_spec(
         mode,
         cohort,
         tags,
+        model_number,
+        hw_version,
         seed,
         rng_skip,
         phase,
@@ -1149,6 +1266,9 @@ fn default_shell_prefix() -> String {
 }
 fn default_stagger_seconds() -> f64 {
     0.2
+}
+fn default_startup_concurrency() -> usize {
+    16
 }
 fn default_queue_wakeup_seconds() -> f64 {
     120.0

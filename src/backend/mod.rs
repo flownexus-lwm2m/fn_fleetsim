@@ -36,6 +36,8 @@ pub struct DeviceSpec {
     pub mode: DeviceMode,
     pub cohort: String,
     pub tags: BTreeMap<String, String>,
+    pub model_number: Option<String>,
+    pub hw_version: Option<String>,
     /// Unique deterministic seed passed to `native_sim --seed=<u32>`.
     pub seed: u32,
     pub rng_skip: u32,

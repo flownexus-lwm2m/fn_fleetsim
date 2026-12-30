@@ -1,0 +1,63 @@
+# Example DTLS 1.2 (X.509 + Connection ID) configuration for fn_fleetsim.
+#
+# 1. Provision per-endpoint credentials signed by your server's test CA:
+#      fn_fleetsim certs provision \
+#        --config examples/dtls.yaml \
+#        --ca-cert /path/to/ca-cert.pem \
+#        --ca-key  /path/to/ca-key.pem
+#    (Or create a standalone local CA with `fn_fleetsim certs init-ca --out certs/ca`.)
+#
+# 2. Validate binaries and certificates:
+#      fn_fleetsim validate --config examples/dtls.yaml
+#
+# 3. Run the DTLS fleet:
+#      fn_fleetsim run --config examples/dtls.yaml
+
+target: local
+
+targets:
+  local:
+    server_uri: coaps://127.0.0.1:5684
+    tls_server_name: localhost
+
+seed: 42
+control_addr: 127.0.0.1:9100
+
+certs_dir: ../certs
+log_dir: ../logs
+state_dir: ../state
+log_max_bytes: 10485760
+log_backup_count: 5
+compress_rotated_logs: true
+
+telemetry_interval_seconds: 30.0
+status_interval_seconds: 60.0
+
+cohorts:
+  - name: indoor
+    model_number: "TempNode-Indoor"
+    hw_version: "1.1.0"
+    tags:
+      environment: indoor
+      site: lab-a
+  - name: outdoor
+    model_number: "TempNode-Outdoor"
+    hw_version: "2.0.0"
+    tags:
+      environment: outdoor
+      site: field-b
+
+native_sim:
+  online_count: 6
+  queue_count: 4
+  endpoint_prefix: sim
+  binary: ../firmware/zephyr-client/build-dtls/zephyr/zephyr.exe
+  queue_binary: ../firmware/zephyr-client/build-dtls-queue/zephyr/zephyr.exe
+  shell_prefix: sim
+  stagger_seconds: 0.2
+  queue_wakeup_seconds: 120.0
+  churn:
+    enabled: false
+    count: 2
+    interval_seconds: 120.0
+    down_seconds: 30.0

@@ -407,6 +407,8 @@ async fn native_sim_fota_reboot_auto_restarts_and_emits_structured_events() {
         mode: DeviceMode::U,
         cohort: "default".to_string(),
         tags: BTreeMap::new(),
+        model_number: None,
+        hw_version: None,
         seed: 101,
         rng_skip: 1,
         phase: 0.0,
@@ -484,6 +486,8 @@ async fn native_sim_device_reboot_and_crash_recovery() {
                 mode: DeviceMode::U,
                 cohort: "default".to_string(),
                 tags: BTreeMap::new(),
+                model_number: None,
+                hw_version: None,
                 seed: 202,
                 rng_skip: 1,
                 phase: 0.0,
@@ -536,6 +540,8 @@ async fn native_sim_device_reboot_and_crash_recovery() {
                 mode: DeviceMode::U,
                 cohort: "default".to_string(),
                 tags: BTreeMap::new(),
+                model_number: None,
+                hw_version: None,
                 seed: 303,
                 rng_skip: 1,
                 phase: 0.0,
@@ -614,12 +620,26 @@ native_sim:
     assert!(err.contains("does not match"));
 }
 
+fn require_real_binaries_in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "0" && v != "false")
+        || std::env::var("FN_FLEETSIM_REQUIRE_REAL_BINARIES")
+            .is_ok_and(|v| !v.is_empty() && v != "0" && v != "false")
+}
+
 #[test]
 fn validates_dtls_binary_capability_marker() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let plain_bin = repo_root.join("firmware/zephyr-client/build/zephyr/zephyr.exe");
     let dtls_bin = repo_root.join("firmware/zephyr-client/build-dtls/zephyr/zephyr.exe");
     if !plain_bin.is_file() || !dtls_bin.is_file() {
+        if require_real_binaries_in_ci() {
+            panic!(
+                "missing real Zephyr binaries under CI/FN_FLEETSIM_REQUIRE_REAL_BINARIES: {}, {}",
+                plain_bin.display(),
+                dtls_bin.display()
+            );
+        }
+        eprintln!("skipping validates_dtls_binary_capability_marker: binaries not built");
         return;
     }
 
@@ -764,6 +784,13 @@ async fn real_zephyr_binary_smoke_test_with_in_process_coap_server() {
     let real_u = repo_root.join("firmware/zephyr-client/build/zephyr/zephyr.exe");
     let real_uq = repo_root.join("firmware/zephyr-client/build-queue/zephyr/zephyr.exe");
     if !real_u.is_file() || !real_uq.is_file() {
+        if require_real_binaries_in_ci() {
+            panic!(
+                "missing real Zephyr binaries under CI/FN_FLEETSIM_REQUIRE_REAL_BINARIES: {}, {}",
+                real_u.display(),
+                real_uq.display()
+            );
+        }
         eprintln!("skipping real_zephyr_binary_smoke_test: binaries not built");
         return;
     }
@@ -870,6 +897,8 @@ native_sim:
         },
         delay_seconds: None,
         duration_seconds: None,
+        start_tick: None,
+        duration_ticks: None,
         allow_empty: false,
     };
     post_fault(&uds_target, &rebind_spec).await.unwrap();
@@ -1006,6 +1035,8 @@ native_sim:
         },
         delay_seconds: None,
         duration_seconds: Some(0.5),
+        start_tick: None,
+        duration_ticks: None,
         allow_empty: false,
     };
     assert!(post_fault(&tcp_addr, &stuck_spec).await.is_err());
@@ -1037,6 +1068,8 @@ native_sim:
         },
         delay_seconds: None,
         duration_seconds: None,
+        start_tick: None,
+        duration_ticks: None,
         allow_empty: false,
     };
     post_fault(&uds_target, &spike_spec).await.unwrap();
@@ -1053,6 +1086,8 @@ native_sim:
         selector: FaultSelector::default(),
         delay_seconds: None,
         duration_seconds: None,
+        start_tick: None,
+        duration_ticks: None,
         allow_empty: false,
     };
     assert!(post_fault(&uds_target, &net_spec).await.is_err());
@@ -1178,6 +1213,8 @@ native_sim:
             },
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         },
     )
@@ -1194,6 +1231,8 @@ native_sim:
             },
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         },
     )
@@ -1309,6 +1348,8 @@ native_sim:
             },
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         },
     )
@@ -1328,6 +1369,8 @@ native_sim:
             },
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         },
     )
@@ -1419,6 +1462,8 @@ native_sim:
             },
             delay_seconds: None,
             duration_seconds: Some(0.15),
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         },
     )
@@ -1506,6 +1551,8 @@ native_sim:
             selector: FaultSelector::default(),
             delay_seconds: None,
             duration_seconds: None,
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         },
     )
@@ -1525,6 +1572,8 @@ native_sim:
             },
             delay_seconds: None,
             duration_seconds: Some(0.25),
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         },
     )
@@ -1628,6 +1677,8 @@ native_sim:
             },
             delay_seconds: None,
             duration_seconds: Some(0.25),
+            start_tick: None,
+            duration_ticks: None,
             allow_empty: false,
         },
     )
@@ -1651,4 +1702,276 @@ native_sim:
         }),
         "B79: fota_rollback_triggered must preserve latched fault_id across reboot even after TTL expiry; events:\n{events_raw}"
     );
+}
+
+#[tokio::test]
+async fn parallel_startup_respects_fail_fast_and_midway_shutdown() {
+    use fn_fleetsim::control::bind_control_listeners;
+    use fn_fleetsim::runner::RunOptions;
+    use tokio::sync::watch;
+
+    let dir = tempdir().unwrap();
+    let mock_u = write_mock_native_sim(dir.path(), "mock_ok.py", "normal");
+    let bad_bin = dir.path().join("nonexistent_binary");
+    let log_dir = dir.path().join("logs");
+    let state_dir = dir.path().join("state");
+
+    // 1. fail_fast must abort startup when an endpoint fails to start.
+    let yaml_fail = format!(
+        r#"
+server_uri: coap://127.0.0.1:5683
+seed: 11
+control_addr: 127.0.0.1:0
+log_dir: "{}"
+state_dir: "{}"
+native_sim:
+  online_count: 1
+  queue_count: 1
+  endpoint_prefix: ff
+  binary: "{}"
+  queue_binary: "{}"
+  startup_concurrency: 2
+  stagger_seconds: 0.0
+"#,
+        log_dir.display(),
+        state_dir.display(),
+        mock_u.display(),
+        bad_bin.display(),
+    );
+    let cfg_fail = FleetConfig::from_yaml_str(&yaml_fail, None).unwrap();
+    let run_dir_fail = FleetRunner::prepare_run_dir(&cfg_fail).unwrap();
+    let event_log_fail = EventLog::open(&run_dir_fail, cfg_fail.seed).unwrap();
+    let fault_engine_fail = FaultEngine::new(cfg_fail.seed, event_log_fail.clone());
+    let backend_fail = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
+        online_binary: cfg_fail.native_sim.resolved_binary(),
+        queue_binary: cfg_fail.native_sim.resolved_queue_binary(),
+        shell_prefix: cfg_fail.native_sim.shell_prefix.clone(),
+        run_dir: run_dir_fail.clone(),
+        state_dir: cfg_fail.state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
+        log_rotation: LogRotationConfig {
+            max_bytes: cfg_fail.log_max_bytes,
+            backup_count: cfg_fail.log_backup_count,
+            compress: cfg_fail.compress_rotated_logs,
+        },
+        event_log: event_log_fail.clone(),
+        fault_engine: Some(fault_engine_fail.clone()),
+        udp_proxy: None,
+    }));
+    let bound_fail = bind_control_listeners(cfg_fail.control_addr, dir.path().join("ff.sock"))
+        .await
+        .unwrap();
+    let (shutdown_tx_fail, _) = watch::channel(false);
+    let start_res = FleetRunner::start_with_bound(
+        cfg_fail,
+        backend_fail,
+        run_dir_fail,
+        event_log_fail,
+        fault_engine_fail,
+        None,
+        bound_fail,
+        RunOptions {
+            fail_fast: true,
+            duration: None,
+        },
+        shutdown_tx_fail,
+    )
+    .await;
+    assert!(
+        start_res.is_err(),
+        "fail_fast must return Err when a device fails to start"
+    );
+
+    // 2. Shutdown midway through a rate-limited startup must cancel remaining launches cleanly.
+    let yaml_cancel = format!(
+        r#"
+server_uri: coap://127.0.0.1:5683
+seed: 12
+control_addr: 127.0.0.1:0
+log_dir: "{}"
+state_dir: "{}"
+native_sim:
+  online_count: 6
+  queue_count: 0
+  endpoint_prefix: cancel
+  binary: "{}"
+  queue_binary: "{}"
+  startup_concurrency: 2
+  startup_rate_per_second: 2.0
+"#,
+        log_dir.display(),
+        state_dir.display(),
+        mock_u.display(),
+        mock_u.display(),
+    );
+    let cfg_cancel = FleetConfig::from_yaml_str(&yaml_cancel, None).unwrap();
+    let run_dir_cancel = FleetRunner::prepare_run_dir(&cfg_cancel).unwrap();
+    let event_log_cancel = EventLog::open(&run_dir_cancel, cfg_cancel.seed).unwrap();
+    let fault_engine_cancel = FaultEngine::new(cfg_cancel.seed, event_log_cancel.clone());
+    let backend_cancel = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
+        online_binary: cfg_cancel.native_sim.resolved_binary(),
+        queue_binary: cfg_cancel.native_sim.resolved_queue_binary(),
+        shell_prefix: cfg_cancel.native_sim.shell_prefix.clone(),
+        run_dir: run_dir_cancel.clone(),
+        state_dir: cfg_cancel.state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
+        log_rotation: LogRotationConfig {
+            max_bytes: cfg_cancel.log_max_bytes,
+            backup_count: cfg_cancel.log_backup_count,
+            compress: cfg_cancel.compress_rotated_logs,
+        },
+        event_log: event_log_cancel.clone(),
+        fault_engine: Some(fault_engine_cancel.clone()),
+        udp_proxy: None,
+    }));
+    let bound_cancel =
+        bind_control_listeners(cfg_cancel.control_addr, dir.path().join("cancel.sock"))
+            .await
+            .unwrap();
+    let (shutdown_tx_cancel, _) = watch::channel(false);
+    let cancel_trigger = shutdown_tx_cancel.clone();
+    tokio::spawn(async move {
+        sleep(Duration::from_millis(250)).await;
+        let _ = cancel_trigger.send(true);
+    });
+    let mut runner_cancel = FleetRunner::start_with_bound(
+        cfg_cancel,
+        backend_cancel,
+        run_dir_cancel,
+        event_log_cancel,
+        fault_engine_cancel,
+        None,
+        bound_cancel,
+        RunOptions::default(),
+        shutdown_tx_cancel,
+    )
+    .await
+    .expect("cancelled startup returns Ok");
+    let snap = runner_cancel.status().await;
+    assert!(
+        snap.endpoints.alive < 6,
+        "midway shutdown must stop launching remaining endpoints (alive={})",
+        snap.endpoints.alive
+    );
+    runner_cancel.stop().await;
+}
+
+#[tokio::test]
+async fn tick_scheduled_fault_uses_fixed_fleet_clock_in_mixed_u_uq_fleet() {
+    let dir = tempdir().unwrap();
+    let mock_u = write_mock_native_sim(dir.path(), "mock_u.py", "normal");
+    let log_dir = dir.path().join("logs");
+    let state_dir = dir.path().join("state");
+
+    // Mixed U + UQ fleet with 0.25s telemetry cadence and 2.0s wakeup cadence.
+    let yaml = format!(
+        r#"
+server_uri: coap://127.0.0.1:5683
+seed: 21
+control_addr: 127.0.0.1:0
+log_dir: "{}"
+state_dir: "{}"
+telemetry_interval_seconds: 0.25
+status_interval_seconds: 60.0
+native_sim:
+  online_count: 1
+  queue_count: 1
+  endpoint_prefix: mix
+  binary: "{}"
+  queue_binary: "{}"
+  stagger_seconds: 0.0
+  queue_wakeup_seconds: 2.0
+"#,
+        log_dir.display(),
+        state_dir.display(),
+        mock_u.display(),
+        mock_u.display(),
+    );
+
+    let cfg = FleetConfig::from_yaml_str(&yaml, None).unwrap();
+    let run_dir = FleetRunner::prepare_run_dir(&cfg).unwrap();
+    let event_log = EventLog::open(&run_dir, cfg.seed).unwrap();
+    let fault_engine = FaultEngine::new(cfg.seed, event_log.clone());
+    let backend = Arc::new(NativeSimBackend::new(NativeSimBackendConfig {
+        online_binary: cfg.native_sim.resolved_binary(),
+        queue_binary: cfg.native_sim.resolved_queue_binary(),
+        shell_prefix: cfg.native_sim.shell_prefix.clone(),
+        run_dir: run_dir.clone(),
+        state_dir: cfg.state_dir.clone(),
+        certs_dir: None,
+        tls_server_name: None,
+        log_rotation: LogRotationConfig {
+            max_bytes: cfg.log_max_bytes,
+            backup_count: cfg.log_backup_count,
+            compress: cfg.compress_rotated_logs,
+        },
+        event_log: event_log.clone(),
+        fault_engine: Some(fault_engine.clone()),
+        udp_proxy: None,
+    }));
+
+    let mut runner =
+        FleetRunner::start_with_faults(cfg, backend, run_dir, event_log, fault_engine, None)
+            .await
+            .expect("runner start");
+
+    let uds_target = format!("unix://{}", runner.control_socket().display());
+    let tcp_target = format!("http://{}", runner.control_addr());
+
+    // Schedule a fault for ticks 2..4 (0.5s..1.0s on the single 0.25s fleet clock).
+    post_fault(
+        &uds_target,
+        &FaultSpec {
+            id: Some("mix-tick".into()),
+            kind: FaultKind::StuckValue {
+                path: "3303/0/5700".into(),
+                value: Some(42.0),
+            },
+            selector: FaultSelector::default(),
+            delay_seconds: None,
+            duration_seconds: None,
+            start_tick: Some(2),
+            duration_ticks: Some(2),
+            allow_empty: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Fault summary must expose start_tick and expires_at_tick.
+    let listed = fetch_faults(&tcp_target).await.unwrap();
+    let f = listed.iter().find(|f| f.id == "mix-tick").unwrap();
+    assert_eq!(f.start_tick, Some(2));
+    assert_eq!(f.expires_at_tick, Some(4));
+
+    // Wait past tick 4 (~1.3s): fault must have expired cleanly, and past start_tick must be rejected.
+    sleep(Duration::from_millis(1300)).await;
+    let listed_after = fetch_faults(&tcp_target).await.unwrap();
+    assert!(
+        !listed_after.iter().any(|f| f.id == "mix-tick"),
+        "mix-tick should have expired on fleet tick 4"
+    );
+
+    let past_res = post_fault(
+        &uds_target,
+        &FaultSpec {
+            id: Some("past-tick".into()),
+            kind: FaultKind::StuckValue {
+                path: "3303/0/5700".into(),
+                value: Some(10.0),
+            },
+            selector: FaultSelector::default(),
+            delay_seconds: None,
+            duration_seconds: None,
+            start_tick: Some(0),
+            duration_ticks: Some(1),
+            allow_empty: false,
+        },
+    )
+    .await;
+    assert!(past_res.is_err(), "past start_tick must be rejected");
+
+    runner.stop().await;
 }
