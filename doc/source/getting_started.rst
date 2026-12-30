@@ -75,11 +75,24 @@ Validate and Run a Fleet
    database. Simulated endpoints create persistent device registrations and
    telemetry records.
 
-Check the example configuration before starting processes:
+Check host prerequisites and the example configuration before starting
+processes:
 
 .. code-block:: console
 
+   $ target/release/fn_fleetsim doctor --config examples/demo.yaml --target local
    $ target/release/fn_fleetsim validate --config examples/demo.yaml --target local
+
+For a DTLS 1.2 fleet (``examples/dtls.yaml``), create a local test Certificate
+Authority (CA) or point at your server's test CA and provision per-endpoint
+X.509 credentials first:
+
+.. code-block:: console
+
+   $ target/release/fn_fleetsim certs init-ca --out certs/ca
+   $ target/release/fn_fleetsim certs provision --config examples/dtls.yaml \
+       --ca-cert certs/ca/ca-cert.pem --ca-key certs/ca/ca-key.pem
+   $ target/release/fn_fleetsim validate --config examples/dtls.yaml
 
 Start the simulator against the ``local`` target in ``examples/demo.yaml``
 (override counts, server URI, or run duration directly on the CLI without

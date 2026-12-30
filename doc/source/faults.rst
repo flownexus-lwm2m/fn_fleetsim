@@ -192,6 +192,14 @@ Optional ``delay_seconds`` (CLI ``--delay <DUR>``) defers activation after
 submission (configured fleet faults start their clock after fleet launch
 completes). Optional ``duration_seconds`` (CLI ``--duration <DUR>``) sets a
 time-to-live (TTL) after which the fault expires and clears automatically.
+Alternatively, ``start_tick`` (CLI ``--start-tick <N>``) and
+``duration_ticks`` (CLI ``--duration-ticks <N>``, ``>= 1``) schedule activation
+and expiry against the fixed-rate fleet tick clock (cadence equals
+``telemetry_interval_seconds``, or ``native_sim.queue_wakeup_seconds`` when
+telemetry is disabled; configs with neither enabled reject tick-scheduled
+faults). ``start_tick`` is mutually exclusive with ``delay_seconds`` and cannot
+be in the past; ``duration_ticks`` is mutually exclusive with
+``duration_seconds``.
 
 CLI Subcommands
 ---------------
@@ -206,8 +214,8 @@ and exit non-zero on failure; ``fault list`` defaults ``--control`` to
 
    * - Command
      - Description
-   * - ``fn_fleetsim fault add <KIND> [kind-opts] [--id <ID>] [--cohort <NAME>...] [--tag <K=V>...] [--fw-version <VER>...] [--mode u|uq...] [--endpoint <NAME>...] [--percent <N>] [--allow-empty] [--delay <DUR>] [--duration <DUR>] [--control <SOCK>]``
-     - Adds a live or delayed fault via ``POST /faults``.
+   * - ``fn_fleetsim fault add <KIND> [kind-opts] [--id <ID>] [--cohort <NAME>...] [--tag <K=V>...] [--fw-version <VER>...] [--mode u|uq...] [--endpoint <NAME>...] [--percent <N>] [--allow-empty] [--delay <DUR> | --start-tick <N>] [--duration <DUR> | --duration-ticks <N>] [--control <SOCK>]``
+     - Adds a live, delayed, or tick-scheduled fault via ``POST /faults``.
    * - ``fn_fleetsim fault list [--control <ADDR_OR_SOCK>] [--json]``
      - Lists active and scheduled faults via ``GET /faults``.
    * - ``fn_fleetsim fault rm <ID> [--control <SOCK>]``

@@ -28,11 +28,12 @@ because those routes are served only over the Unix socket.
        and full ``0600`` Unix socket server. Passing ``--online`` without
        ``--queue`` preserves the configured ``UQ`` count (and vice versa).
        Passing ``--server`` updates unset default plain or DTLS binary paths.
-   * - ``fn_fleetsim status [--control <ADDR_OR_SOCK>] [--json] [--endpoints] [--cohort <NAME>] [--state <registered|alive|down|dead|starting>]``
+   * - ``fn_fleetsim status [--control <ADDR_OR_SOCK>] [--json] [--endpoints] [--cohort <NAME>] [--state <registered|alive|down|dead|starting>] [--watch] [--interval <DUR>]``
      - Queries ``GET /status`` on a running instance. All configured endpoints
        are pre-populated in ``starting`` state before launch so ``total``
        always reflects the full fleet. Pass ``--endpoints`` to list state,
-       firmware version, ``last_ack_at``, and crash counts.
+       firmware version, ``last_ack_at``, and crash counts. Pass ``--watch``
+       (default ``--interval 2s``) to refresh until ``Ctrl+C``.
    * - ``fn_fleetsim wait [--control <ADDR_OR_SOCK>] [--registered <all|N>] [--timeout <DUR>]``
      - Waits until all configured or ``N`` endpoints are registered (default
        ``--registered all --timeout 60s``) and exits non-zero on timeout.
@@ -57,6 +58,17 @@ because those routes are served only over the Unix socket.
        (``FN_FLEETSIM_CAP_DTLS=1``), hostname or ``tls_server_name``, and
        per-endpoint PEM/X.509 validity, non-expiry, and key-to-certificate
        match. Exits non-zero on any error.
+   * - ``fn_fleetsim certs <init-ca|provision> ...``
+     - Creates a self-signed ECDSA P-256 local test Certificate Authority
+       (``init-ca --out <DIR>``) or provisions per-endpoint
+       ``{ca-root.pem, device-chain.pem, device.key}`` credentials signed by a
+       1-tier or 2-tier CA (``provision -c <YAML> --ca-cert <PEM> --ca-key
+       <PEM> [--ca-root <PEM>]``). Skips valid existing credentials unless
+       ``--force`` is passed.
+   * - ``fn_fleetsim doctor [-c|--config <PATH>] [-t|--target <NAME>]``
+     - Inspects ``RLIMIT_NOFILE``, ``XDG_RUNTIME_DIR``, and (when ``--config``
+       is given) binary compatibility, DTLS certificates, and ``control_addr``
+       availability. Exits non-zero on any failure.
 
 YAML Configuration Schema
 -------------------------
@@ -177,6 +189,16 @@ Top-Level Keys
    * - ``compress_rotated_logs``
      - ``true``
      - Gzip-compress rotated device logs (``.log.1.gz`` .. ``.log.<N>.gz``).
+   * - ``keep_runs``
+     - Optional
+     - Maximum number of historical run directories retained under ``log_dir``
+       (including the active run; must be ``>= 1``). Oldest runs are pruned at
+       startup.
+   * - ``max_log_dir_bytes``
+     - Optional
+     - Maximum total byte size across run directories under ``log_dir`` (must
+       be ``>= 1``). Oldest non-active runs are pruned at startup until total
+       size fits.
    * - ``telemetry_interval_seconds``
      - ``30.0``
      - Interval between temperature and humidity reports (``0`` disables).
@@ -185,8 +207,11 @@ Top-Level Keys
      - Interval for compact stdout status summaries (minimum ``0.1``).
    * - ``cohorts``
      - ``[]``
-     - List of ``{ name, tags, online_count?, queue_count?,
-       endpoint_prefix? }``. Endpoint names must be unique and must not
+     - List of ``{ name, tags, online_count?, queue_count?, endpoint_prefix?,
+       model_number?, hw_version? }``. Optional ``model_number`` (LwM2M
+       ``3/0/1``, max 63 bytes) and ``hw_version`` (LwM2M ``3/0/18``, max 31
+       bytes) are passed via ``FN_FLEETSIM_MODEL_NUMBER`` and
+       ``FN_FLEETSIM_HW_VERSION``. Endpoint names must be unique and must not
        contain whitespace, control characters, or ``/``. Ambiguous mixes of
        global and per-cohort counts are rejected during validation.
    * - ``faults``
@@ -232,7 +257,16 @@ Top-Level Keys
      - Command prefix for simulator shell commands.
    * - ``stagger_seconds``
      - ``0.2``
-     - Delay between consecutive endpoint launches.
+     - Delay between consecutive endpoint launch starts when
+       ``startup_rate_per_second`` is unset.
+   * - ``startup_concurrency``
+     - ``16``
+     - Maximum number of endpoints starting in parallel during fleet launch
+       (must be ``>= 1``).
+   * - ``startup_rate_per_second``
+     - Optional
+     - Target endpoint launch rate in endpoints per second (finite, ``> 0``).
+       Overrides ``stagger_seconds`` when set.
    * - ``queue_wakeup_seconds``
      - ``120.0``
      - Interval between ``lwm2m update`` wakeups for ``UQ`` endpoints.
@@ -332,4 +366,7 @@ directory: ``<endpoint>.log`` for process stdout/stderr and
 ``log_max_bytes``, the writer rotates it up to ``log_backup_count`` backups.
 When ``compress_rotated_logs`` is ``true``, rotated backups are
 gzip-compressed (``.log.1.gz`` through ``.log.<N>.gz``) on a blocking worker
-thread to bound disk usage during multi-day runs.
+thread to bound disk usage during multi-day runs. Write and rotation errors are
+counted per writer and surfaced on stderr with rate limiting. When
+``keep_runs`` or ``max_log_dir_bytes`` is configured, oldest historical run
+directories are pruned at startup without deleting the active run or symlinks.
